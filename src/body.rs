@@ -172,6 +172,12 @@ impl Service {
                 if let Err(e) = result {
                     state.error = format!("{e:#}");
                 }
+                if request.query.trim().is_empty() {
+                    // Background prewarming persists its results on disk. Only
+                    // keep the SQLite page cache warm for interactive searches.
+                    sql_interrupt.lock().unwrap().clear();
+                    drop(index.take());
+                }
                 idle_since=std::time::Instant::now();
                 publish(&output, &state, &control);
             }
@@ -930,8 +936,14 @@ pub(crate) fn visible_text(bytes: &[u8]) -> Option<String> {
     }
 }
 pub(crate) fn history_text(json: &str) -> Option<String> {
+    history_item_text(json).filter(|text| !text.is_empty()
+        && !text.starts_with("<environment_context>")
+        && !text.starts_with("# AGENTS.md instructions"))
+}
+
+pub(crate) fn history_item_text(json: &str) -> Option<String> {
     let item: Value = serde_json::from_str(json).ok()?;
-    let text = match item["type"].as_str()? {
+    Some(match item["type"].as_str()? {
         "userMessage" => item["content"]
             .as_array()?
             .iter()
@@ -941,15 +953,7 @@ pub(crate) fn history_text(json: &str) -> Option<String> {
             .join("\n"),
         "agentMessage" if item["phase"] != "analysis" => item["text"].as_str()?.to_string(),
         _ => return None,
-    };
-    if text.is_empty()
-        || text.starts_with("<environment_context>")
-        || text.starts_with("# AGENTS.md instructions")
-    {
-        None
-    } else {
-        Some(text)
-    }
+    })
 }
 
 #[cfg(test)]

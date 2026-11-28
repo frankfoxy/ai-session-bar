@@ -1,4 +1,4 @@
-//! Hover-only, bounded previews. No network, idle queries or dedicated timers.
+//! Bounded local chat previews for hover and notifications.
 use crate::Paths;
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -14,9 +14,11 @@ use std::{
 
 const LIMIT: usize = 32_768;
 const MAX_LINES: usize = 512;
+type UserRevision = (String, String, i64, i64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Preview {
     Text(String),
+    Previous(String),
     Empty,
     Unavailable,
 }
@@ -24,6 +26,8 @@ impl Preview {
     pub fn text(&self, zh: bool) -> String {
         match self {
             Self::Text(text) => format!("{}\n{text}", if zh { "最新回复" } else { "Latest reply" }),
+            Self::Previous(text) => if zh {format!("最新一轮暂无可显示的回复\n\n**上一条可见回复**\n{text}")}
+                else {format!("No visible reply in the latest exchange yet\n\n**Previous visible reply**\n{text}")},
             Self::Empty => if zh {
                 "最新一轮暂无可显示的回复"
             } else {
@@ -42,12 +46,14 @@ impl Preview {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
     source: String,
-    user: Option<(String, String, i64, i64)>,
+    user: Option<UserRevision>,
     agents: Vec<(String, i64, i64)>,
 }
 #[derive(Default)]
 pub struct Reader {
     cache: VecDeque<(String, Key, Preview)>,
+    prompt: String,
+    full_reply: bool,
     #[cfg(test)]
     body_reads: usize,
 }
@@ -64,6 +70,28 @@ fn bound(history: &Connection, id: &str) -> i64 {
         .unwrap_or(i64::MAX)
         .max(0)
 }
+
+fn latest_prompt(history: &Connection, source: &str, limit: i64) -> Result<(Option<UserRevision>, String)> {
+    let mut query = history.prepare(
+        "SELECT item_id,turn_id,rollout_ordinal,updated_at_ordinal,
+            CASE WHEN length(CAST(item_json AS BLOB))<=4194304 THEN item_json END
+         FROM thread_items WHERE thread_id=? AND item_type='userMessage' AND rollout_ordinal<?
+         ORDER BY rollout_ordinal DESC LIMIT 16",
+    )?;
+    let mut rows = query.query(params![source, limit])?;
+    while let Some(row) = rows.next()? {
+        let json: Option<String> = row.get(4)?;
+        let raw = json.as_deref().and_then(crate::body::history_item_text);
+        if raw.as_deref().is_some_and(crate::prompts::internal_context) {
+            continue;
+        }
+        let prompt = raw.as_deref().map(crate::prompts::visible_text).unwrap_or_default();
+        let key = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        return Ok((Some(key), excerpt(&prompt)));
+    }
+    Ok((None, String::new()))
+}
+
 impl Reader {
     pub fn read(&mut self, state: &Connection, history: &Connection, id: &str) -> Result<Preview> {
         let path = state
@@ -83,7 +111,8 @@ impl Reader {
             }
         }
         let limit = bound(history, &source);
-        let user=history.query_row("SELECT item_id,turn_id,rollout_ordinal,updated_at_ordinal FROM thread_items WHERE thread_id=? AND item_type='userMessage' AND rollout_ordinal<? ORDER BY rollout_ordinal DESC LIMIT 1",params![source,limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).optional()?;
+        let (user, prompt) = latest_prompt(history, &source, limit)?;
+        self.prompt = prompt;
         let mut agents = Vec::new();
         if let Some((_, turn, ordinal, _)) = &user {
             let mut q=history.prepare("SELECT item_id,rollout_ordinal,updated_at_ordinal FROM thread_items WHERE thread_id=? AND turn_id=? AND rollout_ordinal>? AND rollout_ordinal<? AND item_type='agentMessage' ORDER BY rollout_ordinal DESC LIMIT 16")?;
@@ -114,15 +143,14 @@ impl Reader {
         }
         let mut result = Preview::Empty;
         if let Some((_, turn, _, _)) = &key.user {
-            // Only the hovered chat is queried; bound long replies to keep the
-            // background cache and native layout reasonably sized.
-            let mut q=history.prepare("SELECT CASE WHEN length(CAST(item_json AS BLOB))<=4194304 AND json_valid(item_json) THEN json_extract(item_json,'$.phase') END,CASE WHEN length(CAST(item_json AS BLOB))<=4194304 AND json_valid(item_json) THEN CASE WHEN json_extract(item_json,'$.type')='agentMessage' AND coalesce(json_extract(item_json,'$.phase'),'')!='analysis' THEN substr(json_extract(item_json,'$.text'),1,32769) END END FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=?")?;
+            let text_limit = if self.full_reply { -1_i64 } else { (LIMIT + 1) as i64 };
+            let mut q=history.prepare("SELECT CASE WHEN length(CAST(item_json AS BLOB))<=4194304 AND json_valid(item_json) THEN json_extract(item_json,'$.phase') END,CASE WHEN length(CAST(item_json AS BLOB))<=4194304 AND json_valid(item_json) THEN CASE WHEN json_extract(item_json,'$.type')='agentMessage' AND coalesce(json_extract(item_json,'$.phase'),'')!='analysis' THEN CASE WHEN ?4<0 THEN json_extract(item_json,'$.text') ELSE substr(json_extract(item_json,'$.text'),1,?4) END END END FROM thread_items WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3")?;
             for (item, _, _) in &key.agents {
                 #[cfg(test)]
                 {
                     self.body_reads += 1;
                 }
-                let (phase, text) = q.query_row(params![source, turn, item], |r| {
+                let (phase, text) = q.query_row(params![source, turn, item, text_limit], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
                         r.get::<_, Option<String>>(1)?,
@@ -131,17 +159,22 @@ impl Reader {
                 if phase.as_deref() == Some("analysis") {
                     continue;
                 }
-                match text {
-                    Some(text) if !text.trim().is_empty() => {
-                        result = Preview::Text(excerpt(&text));
+                if let Some(text) = text {
+                    let text = format_visible_reply(&text, self.full_reply);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if matches!(phase.as_deref(), Some("final" | "final_answer")) {
+                        result = Preview::Text(text);
                         break;
                     }
+                    if result == Preview::Empty {
+                        result = Preview::Text(text);
+                    }
+                } else if result == Preview::Empty {
                     // Do not substitute an older reply when the newest body is absent.
-                    None => {
-                        result = Preview::Unavailable;
-                        break;
-                    }
-                    _ => {}
+                    result = Preview::Unavailable;
+                    break;
                 }
             }
         }
@@ -151,7 +184,59 @@ impl Reader {
         Ok(result)
     }
 }
-fn excerpt(raw: &str) -> String {
+
+fn after_annotation_marker(line: &str) -> Option<&str> {
+    let (index, attributes) = line.strip_prefix(":codex-annotation{index=\"")?.split_once('"')?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(rest) = attributes.strip_prefix('}') {
+        return Some(rest);
+    }
+    let (id, rest) = attributes.strip_prefix(" id=\"")?.split_once("\"}")?;
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+        .then_some(rest)
+}
+
+fn visible_reply(raw: &str) -> String {
+    format_visible_reply(raw, false)
+}
+
+fn format_visible_reply(raw: &str, full: bool) -> String {
+    let finish = |text: &str| {
+        if full { text.trim().to_owned() } else { excerpt(text) }
+    };
+    if !raw.contains(":codex-annotation{") && !raw.contains("&#") {
+        return finish(raw);
+    }
+    let mut fence = None;
+    let mut text = String::new();
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let delimiter = &trimmed[..3];
+            if fence == Some(delimiter) && trimmed == delimiter {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(delimiter);
+            }
+            text.push_str(line);
+        } else if fence.is_some() {
+            text.push_str(line);
+        } else {
+            let mut prose = line;
+            while let Some(rest) = after_annotation_marker(prose.trim_start()) {
+                prose = rest.trim_start_matches([' ', '\t']);
+            }
+            if prose.len() == line.len() || !prose.trim().is_empty() {
+                text.push_str(&crate::prompts::decode_editor_spaces(prose));
+            }
+        }
+    }
+    finish(&text)
+}
+
+pub(crate) fn excerpt(raw: &str) -> String {
     let mut output = String::new();
     let mut lines = 0;
     let mut truncated = false;
@@ -175,6 +260,14 @@ fn excerpt(raw: &str) -> String {
     }
     output
 }
+pub(crate) fn prompt_excerpt(raw: &str) -> String {
+    let mut chars = raw.trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t');
+    let mut text: String = chars.by_ref().take(540).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
 fn open(paths: &Paths, name: &str) -> Result<Connection> {
     let db = Connection::open_with_flags(
         paths.home.join(name),
@@ -189,8 +282,49 @@ pub fn inspect(paths:&Paths,id:&str)->Result<()> {
     let mut reader=Reader::default();let start=Instant::now();let result=reader.read(&state,&history,id)?;let cold_ms=start.elapsed().as_secs_f64()*1000.;
     let start=Instant::now();let _=reader.read(&state,&history,id)?;let warm_ms=start.elapsed().as_secs_f64()*1000.;
     let source=reader.cache.front().map(|(_,key,_)|key.source.as_str());
-    println!("{}",serde_json::json!({"id":id,"history_source":source,"preview":result.text(crate::locale::chinese()),"cold_ms":cold_ms,"warm_ms":warm_ms,"mutations":false}));Ok(())
+    println!("{}",serde_json::json!({"id":id,"history_source":source,"prompt":reader.prompt,"preview":result.text(crate::locale::chinese()),"cold_ms":cold_ms,"warm_ms":warm_ms,"mutations":false}));Ok(())
 }
+#[derive(Default)]
+pub(crate) struct ChatReader {
+    codex: Reader,
+    databases: Option<(Connection, Connection)>,
+}
+
+impl ChatReader {
+    pub(crate) fn notifications(full_reply: bool) -> Self {
+        Self { codex: Reader { full_reply, ..Reader::default() }, databases: None }
+    }
+
+    pub(crate) fn read(&mut self, paths: &Paths, id: &str) -> Result<(String, Preview)> {
+        if let Some(conversation) = crate::antigravity::id(id) {
+            return if self.codex.full_reply { crate::antigravity::read_full_reply(conversation) }
+                else { crate::antigravity::read_preview(conversation) };
+        }
+        if let Some(conversation) = crate::claude::id(id) {
+            return if self.codex.full_reply { crate::claude::read_full_reply(conversation) }
+                else { crate::claude::read_preview(conversation) };
+        }
+        if self.databases.is_none() {
+            self.databases = Some((
+                open(paths, "state_5.sqlite")?,
+                open(paths, "thread_history_1.sqlite")?,
+            ));
+        }
+        let (state, history) = self.databases.as_ref().unwrap();
+        let mut reply = self.codex.read(state, history, id)?;
+        if reply == Preview::Empty {
+            if let Some((_, key, _)) = self.codex.cache.front() {
+                if let Some((_, _, ordinal, _)) = &key.user {
+                    if let Some(previous) = previous_visible(history, &key.source, *ordinal)? {
+                        reply = Preview::Previous(previous);
+                    }
+                }
+            }
+        }
+        Ok((self.codex.prompt.clone(), reply))
+    }
+}
+
 pub struct Service {
     tx: Option<mpsc::SyncSender<String>>,
     handle: Option<thread::JoinHandle<()>>,
@@ -211,13 +345,12 @@ impl Service {
             .name("chat-reply-preview".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let mut reader = Reader::default();
-                let mut databases = None;
+                let mut reader = ChatReader::default();
                 loop {
                     let mut id = match rx.recv_timeout(Duration::from_secs(30)) {
                         Ok(id) => id,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            databases = None;
+                            reader.databases = None;
                             continue;
                         }
                         Err(_) => break,
@@ -225,26 +358,18 @@ impl Service {
                     for latest in rx.try_iter() {
                         id = latest;
                     }
-                    let result = (|| -> Result<Preview> {
-                        if databases.is_none() {
-                            databases = Some((
-                                open(&paths, "state_5.sqlite")?,
-                                open(&paths, "thread_history_1.sqlite")?,
-                            ));
-                        }
-                        let (state, history) = databases.as_ref().unwrap();
-                        let result=reader.read(state, history, &id)?;
-                        if let Some((_, key, _))=reader.cache.front() {
-                            if let Some((item,turn,_,_))=&key.user {
-                                let json:Option<String>=history.query_row("SELECT CASE WHEN length(CAST(item_json AS BLOB))<=4194304 THEN item_json END FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=?",params![key.source,turn,item],|r|r.get(0)).optional()?.flatten();
-                                let prompt=json.as_deref().and_then(crate::body::history_text).map(|v|excerpt(&v)).unwrap_or_default();
-                                let mut cache=prompt_output.lock().unwrap();
-                                if cache.get(&id)!=Some(&prompt) {if cache.len()>=8&&!cache.contains_key(&id){cache.clear();}cache.insert(id.clone(),prompt);changed.fetch_add(1,Ordering::Release);}
+                    let result = match reader.read(&paths, &id) {
+                        Ok((prompt, result)) => {
+                            let mut cache = prompt_output.lock().unwrap();
+                            if cache.get(&id) != Some(&prompt) {
+                                if cache.len() >= 8 && !cache.contains_key(&id) { cache.clear(); }
+                                cache.insert(id.clone(), prompt);
+                                changed.fetch_add(1, Ordering::Release);
                             }
+                            result
                         }
-                        Ok(result)
-                    })()
-                    .unwrap_or(Preview::Unavailable);
+                        Err(_) => Preview::Unavailable,
+                    };
                     let mut published = output.lock().unwrap();
                     if published.get(&id) != Some(&result) {
                         if published.len() >= 8 && !published.contains_key(&id) {
@@ -310,6 +435,33 @@ impl Service {
         }
     }
 }
+
+fn previous_visible(history:&Connection, source:&str, user_ordinal:i64)->Result<Option<String>> {
+    let mut query=history.prepare("SELECT CASE WHEN length(CAST(item_json AS BLOB))<=4194304 AND json_valid(item_json)
+        AND coalesce(json_extract(item_json,'$.phase'),'')!='analysis' THEN substr(json_extract(item_json,'$.text'),1,32769) END
+        FROM thread_items WHERE thread_id=? AND rollout_ordinal<? AND item_type='agentMessage' ORDER BY rollout_ordinal DESC LIMIT 16")?;
+    let mut rows=query.query(params![source,user_ordinal])?;
+    while let Some(row)=rows.next()? {
+        if let Some(text) = row.get::<_, Option<String>>(0)? {
+            let text = visible_reply(&text);
+            if !text.is_empty() {
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn previous_visible_reply_respects_latest_prompt_and_excludes_analysis() {
+    let history=Connection::open_in_memory().unwrap();
+    history.execute_batch("CREATE TABLE thread_items(thread_id,rollout_ordinal,item_type,item_json);
+        INSERT INTO thread_items VALUES('chat',1,'agentMessage','{\"phase\":\"commentary\",\"text\":\"visible\"}'),
+            ('chat',2,'agentMessage','{\"phase\":\"analysis\",\"text\":\"hidden\"}'),
+            ('chat',4,'agentMessage','{\"phase\":\"final_answer\",\"text\":\"new\"}');").unwrap();
+    assert_eq!(previous_visible(&history,"chat",3).unwrap().as_deref(),Some("visible"));
+}
 impl Drop for Service {
     fn drop(&mut self) {
         self.tx.take();
@@ -354,6 +506,35 @@ mod tests {
             params![source, turn, id, kind, ordinal, ordinal, item.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn codex_hover_extracts_annotation_comments_and_selects_the_finished_reply() {
+        let (state, history) = (Connection::open_in_memory().unwrap(), Connection::open_in_memory().unwrap());
+        schema(&state, &history);
+        let raw = "# Response annotations:\nInternal instructions\n<response-annotations>\n[{\"text\":\"Selected quote\",\"annotation\":\"这个参数&#x20;需要再核对\"}]\n</response-annotations>\n\n## My request:\n";
+        let user = |text: &str| serde_json::json!({"type":"userMessage","content":[{"type":"text","text":text}]}).to_string();
+        history.execute("INSERT INTO thread_items VALUES(?,'turn','u','userMessage',1,1,?)",
+            params![ROOT, user(raw)]).unwrap();
+        history.execute("INSERT INTO thread_items VALUES(?,'turn','metadata','userMessage',3,3,?)",
+            params![ROOT, user("<environment_context>\ninternal\n</environment_context>")]).unwrap();
+        insert(&history, ROOT, "turn", "answer", "agentMessage", 2, "final_answer",
+            ":codex-annotation{index=\"1\" id=\"sample\"} 已核对&#x20;该参数。\n:codex-annotation{index=\"2\"}");
+        insert(&history, ROOT, "turn", "progress", "agentMessage", 4, "commentary", "后续进度。");
+        let mut reader = Reader::default();
+        assert_eq!(reader.read(&state, &history, ROOT).unwrap(), Preview::Text("已核对 该参数。".into()));
+        assert_eq!(reader.prompt, "这个参数 需要再核对");
+        assert_eq!(crate::tags::simplify_prompt(raw), reader.prompt);
+    }
+
+    #[test]
+    fn codex_preview_preserves_real_request_text_and_literal_code() {
+        let wrapped = "# Files mentioned by the user:\nmock.png\n## My request:\n检查这一行&#x20;以及下面一行。\n<image name=\"test\">";
+        assert_eq!(crate::prompts::visible_text(wrapped), "检查这一行 以及下面一行。");
+        let raw = "正常正文\n## My request:\n请保留 Markdown 标题。";
+        assert_eq!(crate::prompts::visible_text(raw), raw);
+        let code = "~~~text\n:codex-annotation{index=\"1\"}\n&#x20;\n~~~";
+        assert_eq!(visible_reply(code), code);
     }
     #[test]
     fn latest_visible_reply_is_bound_to_latest_user_and_warm_reads_skip_bodies() {
@@ -547,6 +728,9 @@ mod tests {
         };
         assert_eq!(text.chars().count(), LIMIT + 1);
         assert!(text.ends_with('…'));
+        let mut notifications = ChatReader::notifications(true);
+        let reply = notifications.codex.read(&s, &h, ROOT).unwrap();
+        assert_eq!(reply, Preview::Text("最新回复内容".repeat(20000)));
         let multiline = excerpt(&"line\n".repeat(100));
         assert_eq!(multiline.lines().count(), 100);
         assert!(excerpt(&"line\n".repeat(MAX_LINES+1)).lines().count() <= MAX_LINES);

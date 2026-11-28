@@ -26,6 +26,15 @@ pub struct Rate {
     pub end: f64,
     pub output_tokens: u64,
 }
+const LIVE_RATE_MAX_AGE: f64 = 60.;
+const TOKEN_READ_LIMIT: u64 = 256 * 1024;
+
+pub fn format_rates(live: Option<f64>, previous: Option<f64>, partial: bool) -> String {
+    let display = |rate: Option<f64>| rate.filter(|v| v.is_finite() && *v >= 0.)
+        .map(|v| format!("{v:.1}")).unwrap_or_else(|| "--".into());
+    let suffix = if partial && live.is_some() { "*" } else { "" };
+    format!("{}{suffix}/{} t/s", display(live), display(previous))
+}
 /// Observations from the current rollout, not a claim about model liveness.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Activity {
@@ -45,6 +54,7 @@ impl Activity {
         let label = match (typ, kind) {
             ("event_msg", "task_started") => "started",
             ("event_msg", "token_count") if payload["info"].is_object() => "output",
+            ("token_usage_record", _) if payload["usage"]["output_tokens"].as_u64().is_some_and(|count| count > 0) => "output",
             ("event_msg", "task_complete") => { self.tool_id.clear(); self.tool_started=None; "completed" },
             ("response_item", "function_call" | "custom_tool_call") => {
                 self.tool_id = payload["call_id"].as_str().unwrap_or("").to_string();
@@ -84,6 +94,7 @@ impl Activity {
             "started"=>if zh{"开始处理"}else{"Turn started"}, "output"=>if zh{"Token 已更新"}else{"Token count updated"},
             "tool_started"=>if zh{"工具已启动"}else{"Tool started"}, "tool_finished"=>if zh{"工具已完成"}else{"Tool completed"},
             "response"=>if zh{"模型内容已更新"}else{"Model response updated"}, "completed"=>if zh{"会话已完成"}else{"Turn completed"},
+            "index_update"=>if zh{"会话索引已更新"}else{"Conversation index updated"},
             _=>if zh{"暂无活动记录"}else{"No activity recorded"},
         };
         let when=self.last_at.map(|t| format!("{} · {} {}",crate::telemetry::local_reset(t),if zh{"距今"}else{"ago"},duration((at-t).max(0.)))).unwrap_or_else(||"—".into());
@@ -105,6 +116,8 @@ pub struct Snapshot {
     pub token_at: Option<String>,
     pub output_rate: Option<Rate>,
     #[serde(default)]
+    pub previous_tps: Option<f64>,
+    #[serde(default)]
     pub activity: Activity,
 }
 impl Snapshot {
@@ -115,9 +128,12 @@ impl Snapshot {
             .or(self.tokens_used)
     }
     pub fn rate(&self) -> Option<f64> {
+        if self.turn.completed_at.is_some() || matches!(self.turn.status.as_str(), "completed" | "failed" | "interrupted") {
+            return None;
+        }
         let rate = self.output_rate.as_ref()?;
         let start = self.turn.started_at?;
-        (rate.start >= start && (0.0..=30.0).contains(&(now() - rate.end))).then_some(rate.value)
+        (rate.start >= start && (0.0..=LIVE_RATE_MAX_AGE).contains(&(now() - rate.end))).then_some(rate.value)
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -152,6 +168,8 @@ pub struct Row {
     pub tps: Option<f64>,
     #[serde(default)]
     pub rate_at: Option<f64>,
+    #[serde(default)]
+    pub previous_tps: Option<f64>,
     #[serde(default)]
     pub started_at: Option<f64>,
     #[serde(default)]
@@ -211,7 +229,7 @@ impl Row {
                 && *v >= 0.0
                 && self
                     .rate_at
-                    .is_some_and(|at| (0.0..=30.0).contains(&(now() - at)))
+                    .is_some_and(|at| (0.0..=LIVE_RATE_MAX_AGE).contains(&(now() - at)))
         })
     }
     pub fn status_text(&self) -> String {
@@ -255,17 +273,22 @@ pub struct Recent {
     pub error: String,
 }
 impl Recent {
-    pub fn mark_opened(&mut self, id: &str) -> Option<f64> {
-        let timestamp = self.rows.iter().chain(&self.all_rows).find(|row| row.id == id).map(|row| row.updated_at);
+    pub fn mark_opened(&mut self, id: &str) -> Option<OpenedResult> {
+        let timestamp = self.rows.iter().chain(&self.all_rows).find(|row| row.id == id).map(|row| OpenedResult{updated_at:row.updated_at,completed_at:row.completed_at()});
         for row in self.rows.iter_mut().chain(&mut self.all_rows).chain(&mut self.busy_metrics) {
             if row.id == id { row.is_unread = Some(false); }
         }
         self.loaded_at = now();
         timestamp
     }
-    pub fn apply_opened(&mut self, opened: &mut HashMap<String, f64>) {
+    pub fn apply_opened(&mut self, opened: &mut HashMap<String, OpenedResult>) {
         opened.retain(|id, at| !self.rows.iter().chain(&self.all_rows).any(|row|
-            row.id == *id && (row.state == "Busy" || row.updated_at > *at)));
+            row.id == *id && (row.state == "Busy" || match (at.completed_at,row.completed_at()) {
+                (Some(previous),Some(current))=>current>previous,
+                (Some(_),None)=>false,
+                (None,Some(current))=>current>at.updated_at,
+                (None,None)=>row.updated_at>at.updated_at,
+            })));
         for row in self.rows.iter_mut().chain(&mut self.all_rows).chain(&mut self.busy_metrics) {
             if opened.contains_key(&row.id) { row.is_unread = Some(false); }
         }
@@ -311,6 +334,15 @@ impl Recent {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct OpenedResult { pub updated_at: f64, pub completed_at: Option<f64> }
+
+impl Row {
+    fn completed_at(&self) -> Option<f64> {
+        if self.activity.last_kind == "completed" {self.activity.last_at} else {None}
+    }
+}
+
 #[cfg(test)]
 mod opened_result_tests {
     use super::*;
@@ -328,11 +360,23 @@ mod opened_result_tests {
         let mut refresh=Recent{rows:vec![newer],..Default::default()};
         refresh.apply_opened(&mut opened);
         assert_eq!(refresh.new_result_count(),1);
-        opened.insert(row.id.clone(),12.);
+        opened.insert(row.id.clone(),OpenedResult{updated_at:12.,completed_at:None});
         let mut busy=row; busy.state="Busy".into();
         let mut refresh=Recent{rows:vec![busy],..Default::default()};
         refresh.apply_opened(&mut opened);
         assert!(opened.is_empty());
+    }
+    #[test]
+    fn metadata_updates_do_not_revive_an_opened_result() {
+        let mut row=Row{id:"chat".into(),state:"Done".into(),is_unread:Some(true),updated_at:20.,activity:Activity{last_at:Some(15.),last_kind:"completed".into(),..Default::default()},..Default::default()};
+        let mut recent=Recent{rows:vec![row.clone()],..Default::default()};
+        let mut opened=HashMap::from([(row.id.clone(),recent.mark_opened("chat").unwrap())]);
+        row.updated_at=25.;
+        let mut refreshed=Recent{rows:vec![row.clone()],..Default::default()};
+        refreshed.apply_opened(&mut opened);assert_eq!(refreshed.new_result_count(),0);
+        row.activity.last_at=Some(26.);row.updated_at=26.;
+        let mut next=Recent{rows:vec![row],..Default::default()};
+        next.apply_opened(&mut opened);assert_eq!(next.new_result_count(),1);
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -458,6 +502,16 @@ pub fn expanded_tree(roots: Vec<usize>, rows: &[Row], expanded: &std::collection
     for i in roots {result.push(i);if expanded.contains(&rows[i].id){if let Some(items)=children.get(rows[i].id.as_str()){result.extend(items.iter().copied());}}}
     result
 }
+// Preserve the visible root order during background refreshes, while allowing
+// removed matches to disappear and new matches to be appended in ranked order.
+pub fn stable_filtered_tree(previous: &[String], next: &[usize], rows: &[Row], expanded: &std::collections::HashSet<String>) -> Vec<usize> {
+    let roots: Vec<usize> = next.iter().copied().filter(|&i| rows.get(i).is_some_and(|r| r.parent_id.is_none())).collect();
+    let mut by_id: HashMap<&str, usize> = roots.iter().map(|&i| (rows[i].id.as_str(), i)).collect();
+    let mut ordered = Vec::with_capacity(roots.len());
+    for id in previous { if let Some(i) = by_id.remove(id.as_str()) { ordered.push(i); } }
+    for i in roots { if by_id.remove(rows[i].id.as_str()).is_some() { ordered.push(i); } }
+    expanded_tree(ordered, rows, expanded)
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Emoji {
@@ -578,9 +632,103 @@ struct TokenData {
     usage: Value,
     at: Option<String>,
     rate: Option<Rate>,
+    sample: Option<(f64, u64)>,
+    modern_rate: Option<Rate>,
+    modern_sample: Option<(f64, u64)>,
+    modern_turn: Option<String>,
+    turn_start: Option<f64>,
     execution: crate::telemetry::Execution,
     context_at: Option<f64>,
     activity: Activity,
+}
+impl TokenData {
+    fn observe_rate(sample: &mut Option<(f64, u64)>, rate: &mut Option<Rate>,
+        turn_start: Option<f64>, at: f64, total: u64, first_output: Option<u64>) {
+        let baseline = sample.or_else(|| {
+            let start = turn_start?;
+            let output = first_output.filter(|&count| count > 0)?;
+            ((0.5..=LIVE_RATE_MAX_AGE).contains(&(at - start)))
+                .then_some((start, total.checked_sub(output)?))
+        });
+        if let Some((before, old)) = baseline {
+            let seconds = at - before;
+            if seconds > 0. && total > old {
+                let output_tokens = total - old;
+                *rate = Some(Rate { value: output_tokens as f64 / seconds, start: before, end: at, output_tokens });
+            }
+        }
+        // Settled totals can be reported again without new model output.
+        if sample.is_none_or(|(before, old)| at > before && total != old) {
+            *sample = Some((at, total));
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct CompletedTurn {
+    id: String,
+    started: Option<f64>,
+    completed: Option<f64>,
+    start_offset: Option<u64>,
+    end_offset: Option<u64>,
+    duration_ms: Option<f64>,
+}
+const COMPLETED_TURN_SQL: &str = "SELECT turn_id,started_at,completed_at,rollout_byte_offset,rollout_end_byte_offset,duration_ms FROM thread_turns WHERE thread_id=? AND status='completed' ORDER BY rollout_ordinal DESC LIMIT 1";
+
+fn indexed_completed_turn(query: &mut rusqlite::Statement<'_>, id: &str) -> Option<CompletedTurn> {
+    query.query_row([id], |r| Ok(CompletedTurn {
+        id: r.get(0)?, started: r.get(1)?, completed: r.get(2)?,
+        start_offset: r.get(3)?, end_offset: r.get(4)?, duration_ms: r.get(5)?,
+    })).ok()
+}
+
+fn rate_window(file: &mut File, offset: u64, end: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(end.checked_sub(offset)?.min(TOKEN_READ_LIMIT)).read_to_end(&mut bytes).ok()?;
+    // Exclude any partial record at the end of a bounded read.
+    bytes.truncate(bytes.iter().rposition(|b| *b == b'\n')? + 1);
+    Some(bytes)
+}
+
+fn rate_records<'a>(bytes: &'a [u8], marker: &'a [u8]) -> impl DoubleEndedIterator<Item = Value> + 'a {
+    bytes.split(|b| *b == b'\n')
+        .filter(move |line| line.windows(marker.len()).any(|part| part == marker))
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+fn completed_turn_rate(path: &str, turn: &CompletedTurn) -> Option<f64> {
+    let seconds = turn.duration_ms.filter(|v| *v > 0.).map(|v| v / 1000.)
+        .or_else(|| Some(turn.completed? - turn.started?))?;
+    if !seconds.is_finite() || seconds <= 0. { return None; }
+    let start = turn.start_offset?;
+    let end = turn.end_offset?;
+    let mut file = File::open(path).ok()?;
+    if end > file.metadata().ok()?.len() || end <= start { return None; }
+    let tail = rate_window(&mut file, start.max(end.saturating_sub(TOKEN_READ_LIMIT)), end)?;
+    let output = if let Some(total) = rate_records(&tail, b"\"token_usage_record\"").rev()
+        .filter(|v| v["type"] == "token_usage_record" && v["payload"]["turn_id"] == turn.id)
+        .find_map(|v| v.pointer("/payload/turn_token_usage/output_tokens")?.as_u64()) {
+        total
+    } else {
+        // Older rollouts only expose cumulative session counters. The head
+        // must contain the first response usage to establish the turn baseline.
+        let terminal = rate_records(&tail, b"\"task_complete\"").any(|v|
+            v["type"] == "event_msg" && v["payload"]["type"] == "task_complete" && v["payload"]["turn_id"] == turn.id);
+        if !terminal { return None; }
+        let head = rate_window(&mut file, start, end)?;
+        let started = rate_records(&head, b"\"task_started\"").next()?;
+        if started["payload"]["turn_id"] != turn.id { return None; }
+        let sample = |v: Value| {
+            if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" { return None; }
+            Some((v.pointer("/payload/info/total_token_usage/output_tokens")?.as_u64()?,
+                v.pointer("/payload/info/last_token_usage/output_tokens")?.as_u64()?))
+        };
+        let (first_total, first_output) = rate_records(&head, b"\"token_count\"").filter_map(sample).next()?;
+        let (last_total, _) = rate_records(&tail, b"\"token_count\"").rev().find_map(sample)?;
+        last_total.checked_sub(first_total.checked_sub(first_output)?)?
+    };
+    Some(output as f64 / seconds)
 }
 struct Cache {
     size: u64,
@@ -593,6 +741,7 @@ pub struct Store {
     databases: RefCell<HashMap<String, Rc<Connection>>>,
     cache: HashMap<String, Cache>,
     turn_contexts: HashMap<String, (String, u64, Option<crate::telemetry::Execution>)>,
+    completed_rates: HashMap<String, (CompletedTurn, Option<f64>)>,
     prompts: crate::prompts::Store,
     tag_sources: crate::tags::Sources,
 }
@@ -604,6 +753,7 @@ impl Store {
             databases: RefCell::new(HashMap::new()),
             cache: HashMap::new(),
             turn_contexts: HashMap::new(),
+            completed_rates: HashMap::new(),
             prompts: crate::prompts::Store::default(),
             tag_sources: crate::tags::Sources::default(),
         }
@@ -799,13 +949,28 @@ impl Store {
             }
             snap.usage = tokens.usage;
             snap.token_at = tokens.at;
-            snap.output_rate = tokens.rate;
+            snap.output_rate = tokens.modern_rate.filter(|r| now() - r.end <= LIVE_RATE_MAX_AGE).or(tokens.rate);
             snap.activity = tokens.activity;
             if snap.activity.last_at.zip(snap.turn.started_at).is_some_and(|(at,start)| at < start - 2.) {
                 snap.activity = Activity::default();
             }
         }
+        let history = self.db("thread_history_1.sqlite")?;
+        if let Ok(mut query) = history.prepare_cached(COMPLETED_TURN_SQL) {
+            snap.previous_tps = self.previous_rate(&path, indexed_completed_turn(&mut query, id), &mut 1);
+        }
         Ok(snap)
+    }
+    fn previous_rate(&mut self, path: &str, turn: Option<CompletedTurn>, budget: &mut usize) -> Option<f64> {
+        let turn = turn?;
+        if let Some((cached, rate)) = self.completed_rates.get(path) {
+            if *cached == turn { return *rate; }
+        }
+        if *budget == 0 { return None; }
+        *budget -= 1;
+        let rate = completed_turn_rate(path, &turn);
+        self.completed_rates.insert(path.into(), (turn, rate));
+        rate
     }
     fn turn_context(&mut self, path: &str, turn: &str, offset: u64) -> Option<crate::telemetry::Execution> {
         let size = fs::metadata(path).ok()?.len();
@@ -839,20 +1004,18 @@ impl Store {
                 return Ok(old.data.clone());
             }
         }
-        let mut start = size.saturating_sub(262144);
+        let mut start = size.saturating_sub(TOKEN_READ_LIMIT);
         let mut data = TokenData::default();
         if let Some(old) = self.cache.get(path) {
-            if size >= old.size {
+            if size > old.size && size.saturating_sub(old.offset) <= TOKEN_READ_LIMIT {
                 data = old.data.clone();
-                if size - old.size <= 262144 {
-                    start = old.offset;
-                }
+                start = old.offset;
             }
         }
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity(262144);
-        file.take(262144).read_to_end(&mut bytes)?;
+        let mut bytes = Vec::with_capacity(TOKEN_READ_LIMIT as usize);
+        file.take(TOKEN_READ_LIMIT).read_to_end(&mut bytes)?;
         let end = bytes
             .iter()
             .rposition(|b| *b == b'\n')
@@ -872,6 +1035,25 @@ impl Store {
             if event["type"] == "event_msg" && payload["type"] == "task_started" {
                 data.execution = Default::default();
                 data.context_at = None;
+                data.turn_start = event["timestamp"].as_str().and_then(timestamp);
+                data.sample = None;
+                data.rate = None;
+                data.modern_turn = None;
+                data.modern_sample = None;
+                data.modern_rate = None;
+            }
+            if event["type"] == "token_usage_record" {
+                if let (Some(at), Some(turn), Some(total)) = (event["timestamp"].as_str().and_then(timestamp),
+                    payload["turn_id"].as_str(), payload["turn_token_usage"]["output_tokens"].as_u64()) {
+                    if data.modern_turn.as_deref() != Some(turn) {
+                        data.modern_turn = Some(turn.into());
+                        data.modern_sample = None;
+                        data.modern_rate = None;
+                    }
+                    let first = payload["usage"]["output_tokens"].as_u64().filter(|&n| n == total);
+                    TokenData::observe_rate(&mut data.modern_sample, &mut data.modern_rate, data.turn_start, at, total, first);
+                }
+                continue;
             }
             if event["type"] != "event_msg"
                 || payload["type"] != "token_count"
@@ -880,24 +1062,14 @@ impl Store {
                 continue;
             }
             let at = event["timestamp"].as_str().map(String::from);
-            if let (Some(before), Some(after), Some(old), Some(new)) = (
-                data.at.as_deref().and_then(timestamp),
+            if let (Some(after), Some(new)) = (
                 at.as_deref().and_then(timestamp),
-                data.usage
-                    .pointer("/total_token_usage/output_tokens")
-                    .and_then(Value::as_u64),
                 payload
                     .pointer("/info/total_token_usage/output_tokens")
                     .and_then(Value::as_u64),
             ) {
-                if after > before && new > old {
-                    data.rate = Some(Rate {
-                        value: (new - old) as f64 / (after - before),
-                        start: before,
-                        end: after,
-                        output_tokens: new - old,
-                    });
-                }
+                let first = payload.pointer("/info/last_token_usage/output_tokens").and_then(Value::as_u64);
+                TokenData::observe_rate(&mut data.sample, &mut data.rate, data.turn_start, after, new, first);
             }
             data.usage = payload["info"].clone();
             data.at = at;
@@ -927,7 +1099,8 @@ impl Store {
             .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
             .collect();
         // Local metadata supplies the complete list even when the app's status
-        // snapshot is bounded. Fetch token logs only for confirmed busy chats.
+        // snapshot is bounded. Read active tails and hydrate completed rates
+        // gradually, using indexed offsets and caching each completed turn.
         let mut rows = self.sessions()?;
         if let Ok(db) = self.db("state_5.sqlite") {
             self.tag_sources.enrich(&self.paths, &db, payload, &mut rows);
@@ -945,6 +1118,9 @@ impl Store {
         let mut capacity_unresolved=Vec::new();
         let capacity_available=capacity_turns.is_some();
         let mut durations = history.prepare("SELECT SUM(CASE WHEN started_at IS NOT NULL AND completed_at >= started_at THEN completed_at-started_at END) FROM thread_turns WHERE thread_id=?")?;
+        let mut completed_turns = history.prepare_cached(COMPLETED_TURN_SQL).ok();
+        let mut rollout_paths = state.prepare_cached("SELECT rollout_path FROM threads WHERE id=?").ok();
+        let mut completed_read_budget = 8;
         for row in &mut rows {
             row.total_seconds = durations.query_row([&row.id], |r| r.get(0))?;
             let entry = entries
@@ -1010,8 +1186,15 @@ impl Store {
                     row.started_at = snapshot.turn.started_at;
                     row.tps = snapshot.rate();
                     row.rate_at = snapshot.output_rate.as_ref().map(|r| r.end);
+                    row.previous_tps = snapshot.previous_tps;
                     row.execution = snapshot.execution;
                     row.activity = snapshot.activity;
+                }
+            } else if let (Some(turns), Some(paths)) = (&mut completed_turns, &mut rollout_paths) {
+                if let Some(turn) = indexed_completed_turn(turns, &row.id) {
+                    if let Ok(path) = paths.query_row([&row.id], |r| r.get::<_, String>(0)) {
+                        row.previous_tps = self.previous_rate(&path, Some(turn), &mut completed_read_budget);
+                    }
                 }
             }
         }
@@ -1061,6 +1244,9 @@ pub fn load_recent(paths: &Paths) -> Recent {
         .chain(&mut recent.all_rows)
         .chain(&mut recent.busy_metrics)
     {
+        // A persisted unread flag can be days old after a restart or migration.
+        // Do not show it as a newly completed result until Codex confirms it.
+        if row.is_unread == Some(true) { row.is_unread = None; }
         if row.label.starts_with("# Files") || row.label.starts_with("## Referenced chats") {
             row.label = display_title(None, &row.label);
         }
@@ -1106,6 +1292,15 @@ mod tests {
         assert_eq!(expanded_tree(vec![0,1],&rows,&Default::default()),vec![0,1]);
         assert_eq!(expanded_tree(vec![0,1],&rows,&std::collections::HashSet::from(["a".into()])),vec![0,3,1]);
         assert_eq!(expanded_tree(vec![1,0],&rows,&std::collections::HashSet::from(["a".into(),"b".into()])),vec![1,2,0,3]);
+    }
+    #[test]
+    fn refresh_keeps_visible_order_and_child_grouping() {
+        let rows=vec![Row{id:"a".into(),..Default::default()},Row{id:"b".into(),..Default::default()},Row{id:"c".into(),..Default::default()},Row{id:"child-a".into(),parent_id:Some("a".into()),..Default::default()}];
+        let previous=vec!["a".into(),"child-a".into(),"b".into()];
+        let expanded=std::collections::HashSet::from(["a".to_string()]);
+        assert_eq!(stable_filtered_tree(&previous,&[1,2,0,3],&rows,&expanded),vec![0,3,1,2]);
+        assert_eq!(stable_filtered_tree(&previous,&[2,1],&rows,&expanded),vec![1,2]);
+        assert_eq!(stable_filtered_tree(&[],&[1,2,0,3],&rows,&expanded),vec![1,2,0,3]);
     }
     #[test]
     fn spawned_agents_are_associated_only_with_their_actual_visible_parent() {
@@ -1188,6 +1383,20 @@ mod tests {
             },
             directory,
         )
+    }
+
+    #[test]
+    fn cached_unread_results_wait_for_live_confirmation() {
+        let (mut paths,dir)=fixture("stale-unread"); paths.runtime=dir.clone();
+        let row=json!({"id":"old","label":"old","state":"Done","is_unread":true,"updated_at":10});
+        paths.write("recent-cache.json",&json!({"rows":[row.clone()],"all_rows":[row],"loaded_at":11}));
+        let cached=load_recent(&paths);
+        assert!(cached.stale);
+        assert_eq!(cached.rows[0].is_unread,None);
+        assert_eq!(cached.new_result_count(),0);
+        let mut confirmed=Recent{rows:vec![Row{id:"old".into(),state:"Done".into(),is_unread:Some(true),..Default::default()}],..Default::default()};
+        confirmed.carry_read_state(&cached);
+        assert_eq!(confirmed.new_result_count(),1);
     }
 
     #[test]
@@ -1324,6 +1533,33 @@ mod tests {
         std::fs::write(&file, format!("{first}\n")).unwrap();
         let reset = store.tokens(path).unwrap();
         assert!(reset.rate.is_none());
+    }
+
+    #[test]
+    fn modern_usage_tracks_live_samples_and_the_indexed_completed_turn() {
+        let (paths, dir) = fixture("turn-rates");
+        let file = dir.join("rates.jsonl");
+        let record = |at: &str, id: &str, total, turn_total, output| {
+            serde_json::json!({"type":"token_usage_record","timestamp":at,"payload":{
+                "turn_id":id,"thread_token_usage":{"output_tokens":total},
+                "turn_token_usage":{"output_tokens":turn_total},"usage":{"output_tokens":output}}})
+        };
+        let first = record("2026-11-18T03:00:10Z", "previous", 1100, 100, 100);
+        let duplicate = serde_json::json!({"type":"event_msg","timestamp":"2026-11-18T03:00:11Z",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":900}}}});
+        let final_sample = record("2026-11-18T03:00:20Z", "previous", 1300, 300, 200);
+        let previous = format!("{first}\n{duplicate}\n{final_sample}\n");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, &previous).unwrap();
+        let mut store = Store::new(&paths);
+        assert_eq!(store.tokens(path).unwrap().modern_rate.unwrap().value, 20.);
+        let started = serde_json::json!({"type":"event_msg","timestamp":"2026-11-18T03:00:30Z","payload":{"type":"task_started"}});
+        let current = record("2026-11-18T03:00:35Z", "current", 1375, 75, 75);
+        std::fs::write(&file, format!("{previous}{started}\n{current}\n")).unwrap();
+        assert_eq!(store.tokens(path).unwrap().modern_rate.unwrap().value, 15.);
+        let turn = CompletedTurn { id: "previous".into(), started: None, completed: None,
+            start_offset: Some(0), end_offset: Some(previous.len() as u64), duration_ms: Some(30_000.) };
+        assert_eq!(completed_turn_rate(path, &turn), Some(10.));
     }
 
     #[test]
@@ -1552,7 +1788,7 @@ mod tests {
     fn expired_rates_excluded() {
         let r = Row {
             tps: Some(20.0),
-            rate_at: Some(now() - 31.0),
+            rate_at: Some(now() - LIVE_RATE_MAX_AGE - 1.),
             ..Row::default()
         };
         assert!(r.rate().is_none());

@@ -69,7 +69,7 @@ pub fn get_notice(
         output,
         limit,
         stop,
-        &["divin.cc", "codex-resets.com"],
+        &["divin.cc", "codex-resets.com", "nextreset.net", "nextreset.org"],
     )
 }
 fn request(
@@ -144,9 +144,11 @@ fn request(
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes()),
         )?;
-        let mut headers =
+        let mut headers = if hosts.contains(&"api.github.com") {
             "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
-                .to_owned();
+        } else {
+            "Accept: application/json\r\n"
+        }.to_owned();
         if !etag.is_empty() && etag.len() < 512 && !etag.contains(['\r', '\n']) {
             headers.push_str(&format!("If-None-Match: {etag}\r\n"));
         }

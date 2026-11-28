@@ -47,6 +47,8 @@ pub const PALETTE: [(u32, u32); 6] = [
 pub struct Custom {
     pub definitions: Vec<Tag>,
     pub chats: HashMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub antigravity_icons: HashMap<String, String>,
 }
 impl Custom {
     pub fn load(paths: &Paths) -> Self {
@@ -56,6 +58,8 @@ impl Custom {
         value.definitions.retain(|t| {
             t.kind == Kind::Custom && t.key.starts_with("custom:") && !t.label.trim().is_empty()
         });
+        value.antigravity_icons.retain(|id,icon|
+            crate::antigravity::id(id).is_some() && !icon.is_empty() && icon.len()<=128);
         value
     }
     pub fn save(&self, paths: &Paths) -> Result<()> {
@@ -366,40 +370,11 @@ impl Sources {
 
 /// Compact visible user prose, excluding transport envelopes and context blocks.
 pub fn simplify_prompt(raw: &str) -> String {
-    let mut text = raw.trim();
-    if let Some((_, request)) = text.split_once("## My request:") {
-        text = request.trim();
-    }
-    let skip = [
-        "# AGENTS.md",
-        "<environment_context>",
-        "<heartbeat>",
-        "<send_user_message_question_reply>",
-    ];
-    if skip.iter().any(|prefix| text.starts_with(prefix)) {
-        return String::new();
-    }
-    let mut in_context = false;
+    let text = crate::prompts::visible_text(raw);
     let mut parts = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.starts_with("<in-app-browser-context") {
-            in_context = true;
-            continue;
-        }
-        if line.starts_with("</in-app-browser-context>") {
-            in_context = false;
-            continue;
-        }
-        if in_context
-            || line.is_empty()
-            || line.starts_with("<image")
-            || line.starts_with("# Files mentioned")
-            || line.starts_with("## Referenced chats")
-            || line.starts_with("Image attachment:")
-            || line.starts_with("Distinguish instructions")
-            || line.starts_with("```")
-        {
+        if line.is_empty() || line.starts_with("```") {
             continue;
         }
         parts.push(line);

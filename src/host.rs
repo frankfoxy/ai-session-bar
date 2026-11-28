@@ -1,18 +1,65 @@
 use crate::{data::Store, now, Paths, State, Stop};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 use windows::{
-    core::{PWSTR, VARIANT},
+    core::{BSTR, PWSTR, VARIANT},
     Win32::{
         Foundation::*,
         System::{Com::*, Threading::*},
         UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
     },
 };
+
+// Read the properties of matching UI Automation elements in a single
+// provider request instead of making a cross-process call for each property.
+pub(crate) struct CachedElements {
+    condition: IUIAutomationCondition,
+    cache: IUIAutomationCacheRequest,
+}
+
+impl CachedElements {
+    pub(crate) unsafe fn new(
+        ui: &IUIAutomation,
+        kinds: &[UIA_CONTROLTYPE_ID],
+        properties: &[UIA_PROPERTY_ID],
+    ) -> Result<Self> {
+        let mut conditions = kinds.iter().map(|kind| {
+            ui.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(kind.0))
+        });
+        let first = conditions.next().context("No UI Automation control type")??;
+        let condition = conditions.try_fold(first, |combined, next| {
+            ui.CreateOrCondition(&combined, &next?)
+        }).context("Combine UI Automation control types")?;
+        let cache = ui.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
+        for &property in properties { cache.AddProperty(property)?; }
+        Ok(Self { condition, cache })
+    }
+
+    pub(crate) unsafe fn find(
+        &self, root: &IUIAutomationElement,
+    ) -> Result<impl Iterator<Item = IUIAutomationElement>> {
+        let matches = root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache)?;
+        Ok((0..matches.Length()?.min(2500)).filter_map(move |index| matches.GetElement(index).ok()))
+    }
+}
+
+pub(crate) unsafe fn cached_document_route(element: &IUIAutomationElement) -> Option<String> {
+    let value = element.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok()?;
+    BSTR::try_from(&value).ok().map(|value| value.to_string())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockedWindow {
+    pub hwnd: isize,
+    pub conversation: Option<String>,
+    pub label: String,
+    pub slot: Option<[i32; 4]>,
+}
 
 pub unsafe fn visible_windows() -> Vec<isize> {
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
@@ -81,6 +128,30 @@ pub unsafe fn bounds(hwnd: isize) -> Option<[i32; 4]> {
 pub unsafe fn shown(hwnd: isize) -> bool {
     let h = HWND(hwnd as *mut _);
     hwnd != 0 && IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+}
+
+pub unsafe fn request_foreground(hwnd: HWND) {
+    if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() { return; }
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    if GetForegroundWindow() != hwnd {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub unsafe fn focus(hwnd: HWND) -> bool {
+    request_foreground(hwnd);
+    for _ in 0..12 {
+        if GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+        if GetForegroundWindow() != hwnd && !IsIconic(hwnd).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    false
 }
 
 /// Best-effort sidebar expansion before navigating. Never toggle an already
@@ -199,6 +270,11 @@ impl Tracker {
         Ok((self.hwnd, id, name))
     }
     unsafe fn titlebar(&self, hwnd: isize) -> Result<Option<[i32; 4]>> {
+        titlebar(&self.ui, hwnd)
+    }
+}
+
+pub(crate) unsafe fn titlebar(ui: &IUIAutomation, hwnd: isize) -> Result<Option<[i32; 4]>> {
         if !shown(hwnd) {
             return Ok(None);
         }
@@ -206,8 +282,8 @@ impl Tracker {
             return Ok(None);
         };
         let scale = GetDpiForWindow(HWND(hwnd as *mut _)).max(96) as f64 / 96.0;
-        let root = self.ui.ElementFromHandle(HWND(hwnd as *mut _))?;
-        let condition = self.ui.CreateTrueCondition()?;
+        let root = ui.ElementFromHandle(HWND(hwnd as *mut _))?;
+        let condition = ui.CreateTrueCondition()?;
         let mut controls = Vec::new();
         let mut count = 0;
         unsafe fn visit(
@@ -277,7 +353,6 @@ impl Tracker {
         let width = ((rect[2] - rect[0]) as f64 / scale).round() as i32;
         controls.push([width - 140, 0, width, 36]);
         Ok(Some(titlebar_slot(width, &controls)))
-    }
 }
 impl Drop for Tracker {
     fn drop(&mut self) {
@@ -352,11 +427,13 @@ pub fn start(paths: &Paths, state: &State, stop: &Stop) -> Vec<thread::JoinHandl
             thread::sleep(Duration::from_millis(delay));
         }
     }));
-    let (s, done) = (state.clone(), stop.clone());
+    let (s, done, p) = (state.clone(), stop.clone(), paths.clone());
     handles.push(thread::spawn(move || unsafe {
         let mut tracker = None;
         let mut last_geometry = None;
         let mut layout_checked = Instant::now();
+        let store = Store::new(&p);
+        let mut secondary: Vec<DockedWindow> = Vec::new();
         while !done.load(Ordering::Relaxed) {
             if tracker.is_none() {
                 tracker = Tracker::new().ok();
@@ -376,6 +453,24 @@ pub fn start(paths: &Paths, state: &State, stop: &Stop) -> Vec<thread::JoinHandl
                     }
                   }
                 }
+            }
+            if let Some(t) = &tracker {
+                let mut next = Vec::new();
+                let condition = t.ui.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok();
+                if let Some(condition) = condition {
+                    for window in visible_windows().into_iter().filter(|&window| window != hwnd) {
+                        let label = t.ui.ElementFromHandle(HWND(window as *mut _)).ok()
+                            .and_then(|root| root.FindFirst(TreeScope_Descendants, &condition).ok())
+                            .and_then(|doc| doc.CurrentName().ok()).map(|name| name.to_string()).unwrap_or_default();
+                        let previous = secondary.iter().find(|row| row.hwnd == window);
+                        let (conversation, slot) = match previous {
+                            Some(previous) if previous.label == label => (previous.conversation.clone(), previous.slot),
+                            _ => (store.resolve(&label).ok().flatten(), t.titlebar(window).ok().flatten()),
+                        };
+                        next.push(DockedWindow { hwnd: window, label, conversation, slot });
+                    }
+                }
+                if next != secondary { s.lock().unwrap().codex_windows = next.clone(); secondary = next; }
             }
             for _ in 0..10 {
                 if done.load(Ordering::Relaxed) {

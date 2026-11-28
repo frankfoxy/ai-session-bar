@@ -248,7 +248,7 @@ struct UString {
     max: u16,
     ptr: *const u16,
 }
-unsafe fn command(h: HANDLE) -> Result<Vec<String>> {
+pub(crate) unsafe fn process_arguments(h: HANDLE) -> Result<Vec<String>> {
     type Query =
         unsafe extern "system" fn(HANDLE, u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
     let address = GetProcAddress(
@@ -261,7 +261,7 @@ unsafe fn command(h: HANDLE) -> Result<Vec<String>> {
     let mut needed = 0;
     ensure!(
         query(h, 60, buffer.as_mut_ptr() as *mut _, 65536, &mut needed) >= 0,
-        "Git command is unavailable"
+        "Process command line is unavailable"
     );
     let u = &*(buffer.as_ptr() as *const UString);
     let base = buffer.as_ptr() as usize;
@@ -279,9 +279,9 @@ unsafe fn command(h: HANDLE) -> Result<Vec<String>> {
     text.push(0);
     let mut argc = 0;
     let argv = CommandLineToArgvW(PCWSTR(text.as_ptr()), &mut argc);
-    ensure!(!argv.is_null(), "Invalid Git arguments");
+    ensure!(!argv.is_null(), "Invalid process arguments");
     let result = (|| {
-        ensure!((1..=512).contains(&argc), "Too many Git arguments");
+        ensure!((1..=512).contains(&argc), "Too many process arguments");
         std::slice::from_raw_parts(argv, argc as usize)
             .iter()
             .map(|arg| arg.to_string().map_err(Into::into))
@@ -455,7 +455,7 @@ impl Inspector {
                         .map(Handle)
                         .and_then(|h| {
                             if created(h.0).ok() == Some(p.created_ticks) {
-                                command(h.0).ok().and_then(|a| read_verb(&a))
+                                process_arguments(h.0).ok().and_then(|a| read_verb(&a))
                             } else {
                                 None
                             }
@@ -530,7 +530,7 @@ fn source(candidate: &Candidate) -> Source {
         let handle=Handle(raw);
         if created(handle.0).ok()==Some(result.git_created_ticks){
             result.context=attribution::process(handle.0);
-            result.command=command(handle.0).unwrap_or_default().into_iter().take(40)
+            result.command=process_arguments(handle.0).unwrap_or_default().into_iter().take(40)
                 .map(|arg|arg.chars().take(512).collect()).collect();
         }
     }}
@@ -836,7 +836,7 @@ impl Guard {
                         "Codex ancestry changed"
                     );
                     ensure!(
-                        read_verb(&command(h.0)?).is_some(),
+                        read_verb(&process_arguments(h.0)?).is_some(),
                         "Write operation or unknown Git command protected"
                     );
                     self.event(json!({"time":chrono::Local::now().to_rfc3339(),"type":"termination_requested","reason":reason,"pid":victim.process.pid,"created_ticks":victim.process.created_ticks,"codex_pid":victim.origin.0,"codex_created_ticks":victim.origin.1,"image":victim.path,"verb":victim.verb,"private_bytes":victim.process.private}));
@@ -1094,7 +1094,7 @@ mod tests {
         unsafe {
             assert!(created(GetCurrentProcess()).unwrap() > 0);
             assert!(!owner(GetCurrentProcess()).unwrap().is_empty());
-            assert!(!command(GetCurrentProcess()).unwrap().is_empty());
+            assert!(!process_arguments(GetCurrentProcess()).unwrap().is_empty());
         }
     }
     #[test]

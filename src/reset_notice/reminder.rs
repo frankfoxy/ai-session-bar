@@ -21,14 +21,19 @@ pub struct Reminder {
 impl Reminder {
     pub fn text(&self, zh: bool) -> (String, String) {
         let observed = self.notice.posts.first().is_some_and(|post| post.observed);
-        let title = match (self.notice.completed, observed, zh) {
+        let title = if self.notice.kind=="reset_card" {match (self.notice.completed,zh) {
+            (true,true)=>"Codex 重置卡：来源报告已发放",
+            (false,true)=>"Codex 重置卡发放预告",
+            (true,false)=>"Codex reset card reported issued",
+            (false,false)=>"Codex reset card forecast",
+        }} else { match (self.notice.completed, observed, zh) {
             (true, true, true) => "Codex 额度重置：站点已观测到",
             (true, false, true) => "Codex 额度重置：来源报告已完成",
             (false, _, true) => "Codex 新的重置预告",
             (true, true, false) => "Codex reset observed by tracker",
             (true, false, false) => "Codex reset reported complete",
             (false, _, false) => "New Codex reset announcement",
-        };
+        }};
         let when = if self.notice.completed {
             date(self.notice.at, "%m-%d %H:%M %:z")
         } else {

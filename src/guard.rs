@@ -1,5 +1,6 @@
 //! Integrated Codex Git protection, settings and status. No companion process.
 mod worker;
+pub(crate) use worker::process_arguments;
 pub(crate) mod collect;
 mod attribution;
 mod archive;

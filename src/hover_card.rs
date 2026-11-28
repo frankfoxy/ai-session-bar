@@ -78,8 +78,15 @@ impl App {
         let fallback=entry.as_ref().map(|e|crate::data::Row{id:e.id.clone(),label:e.title.clone(),disk_bytes:Some(e.bytes),state:if e.note=="running"||self.repair_activity.contains(id){"Busy".into()}else if matches!(e.last_status.as_str(),"completed"|"failed"|"interrupted"|"cancelled"|"canceled"){"Done".into()}else{"Unknown".into()},..Default::default()});
         let Some(row)=self.rows.iter().find(|r|r.id==id).or(fallback.as_ref())else{return 0.};let height=self.hover_card.height;let reply_bottom=height-14.;
         p.fill(rect(0.,0.,WIDTH,height),0x273237,11.);p.border(rect(0.5,0.5,WIDTH-1.,height-1.),0x4a626b,11.);
-        let icon=self.catalog.icon(&row.label);if !icon.is_empty(){p.fill(rect(12.,8.,26.,26.),0x394e57,6.);p.label(&icon,rect(14.,7.,24.,28.),16.,TEXT,true);}
-        let (status,color,bg)=match row.state.as_str(){"Busy"=>(if zh{"运行中"}else{"Busy"},ORANGE,0x514033),"Done"=>(if zh{"已完成"}else{"Done"},GREEN,0x29493d),"Stopped"=>(if zh{"已停止"}else{"Stopped"},MUTED,0x364047),"Failed"=>(if zh{"失败"}else{"Failed"},0xe67f83,0x4a3437),_=>(if zh{"未知"}else{"Unknown"},MUTED,0x364047)};
+        let provider=crate::provider::Provider::of(id);
+        let ag=provider==crate::provider::Provider::Antigravity;
+        let icon=self.session_icon(id,&row.label);
+        if provider!=crate::provider::Provider::Codex && icon.is_empty() {
+            p.source_badge(provider,rect(12.,8.,26.,26.),25.,SourceBadgeStyle::Standard);
+        } else {
+            if !icon.is_empty(){p.fill(rect(12.,8.,26.,26.),0x394e57,6.);p.label(&icon,rect(14.,7.,24.,28.),16.,TEXT,true);}
+        }
+        let (status,color,bg)=match row.state.as_str(){"Busy"=>(if zh{"运行中"}else{"Busy"},ORANGE,0x514033),"Waiting"=>(if zh{"等待输入"}else{"Needs input"},WAITING_MARK,0x453951),"Done"=>(if zh{"已完成"}else{"Done"},GREEN,0x29493d),"Stopped"=>(if zh{"已停止"}else{"Stopped"},MUTED,0x364047),"Failed"=>(if zh{"失败"}else{"Failed"},0xe67f83,0x4a3437),_=>(if zh{"未知"}else{"Unknown"},MUTED,0x364047)};
         let model=crate::telemetry::Execution{model:row.execution.model.clone(),effort:String::new(),service_tier:None}.short();
         let model=if model.is_empty(){if zh{"未知"}else{"Unknown"}}else{&model};
         let effort=match row.execution.effort.as_str(){"none"=>"Off","minimal"=>"Min","low"=>"L","medium"=>"M","high"=>"High","xhigh"=>"XH","max"=>"Max","ultra"=>"Ultra",""=>if zh{"未知"}else{"Unknown"},other=>other};
@@ -88,12 +95,17 @@ impl App {
         let status_w=(p.width(status,10.)+23.).clamp(54.,78.);let status_x=WIDTH-12.-status_w;
         let model_w=(p.width(model,10.)+18.).clamp(48.,100.);let effort_w=(p.width(effort,10.)+17.).clamp(38.,66.);
         let size_w=(p.width(&size,10.)+17.).clamp(48.,93.);
-        let telemetry_w=model_w+effort_w+size_w+12.;let telemetry_x=status_x-8.-telemetry_w;
+        let telemetry_w=if ag{88.}else{model_w+effort_w+size_w+12.};let telemetry_x=status_x-8.-telemetry_w;
         p.label(self.catalog.strip(&row.label),rect(45.,7.,(telemetry_x-51.).max(65.),28.),12.,TEXT,false);
         let mut x=telemetry_x;
+        if ag {
+            p.fill(rect(x,9.,telemetry_w,24.),0x37475c,6.);
+            p.label("Antigravity",rect(x+5.,9.,telemetry_w-10.,24.),11.,0xb6d0ff,true);
+        } else {
         p.border(rect(x,14.,11.,12.),0x9db7e6,2.);p.fill(rect(x+3.,17.,5.,6.),0x9db7e6,1.);p.label(model,rect(x+15.,7.,model_w-15.,28.),10.,MODEL,false);x+=model_w;
         p.line(x+2.,13.,x+2.,28.,0x40535a,1.);x+=6.;p.line(x+6.,14.,x+6.,26.,MODEL,1.3);p.line(x,20.,x+12.,20.,MODEL,1.3);p.line(x+2.,16.,x+10.,24.,MODEL,1.);p.line(x+10.,16.,x+2.,24.,MODEL,1.);p.label(effort,rect(x+15.,7.,effort_w-15.,28.),10.,MODEL,false);x+=effort_w;
         p.line(x+2.,13.,x+2.,28.,0x40535a,1.);x+=6.;p.border(rect(x+1.,14.,10.,12.),0x75c7cf,2.);p.line(x+4.,18.,x+8.,18.,0x75c7cf,1.);p.line(x+4.,22.,x+8.,22.,0x75c7cf,1.);p.label(&size,rect(x+15.,7.,size_w-15.,28.),10.,TEXT,false);
+        }
         p.fill(rect(status_x,9.,status_w,24.),bg,12.);p.circle(status_x+10.,21.,3.,color);p.label(status,rect(status_x+17.,9.,status_w-20.,24.),10.,color,false);
         p.line(12.,43.,WIDTH-12.,43.,0x40535a,1.);
         let detail=row.activity.detail(&row.state,row.started_at,now(),zh,self.settings.refresh.activity_stall_secs).replace('\n',"  ·  ");
@@ -113,9 +125,24 @@ impl App {
                 if e.issue {let note=crate::repair::note(&e.note,zh);p.label(note,rect(14.,y,WIDTH-70.,23.),10.,ORANGE,false);y+=25.;}
                 if !e.result.is_empty()&&!e.result.starts_with("cleaned:")&&!e.result.starts_with("reduced:")&&e.result!="repaired"&&e.result!="decompressed"{let msg=format!("{}: {}",if zh{"操作结果"}else{"Operation result"},e.result);if let Ok(layout)=p.layout(&msg,11.,false,WIDTH-72.,12000.,true,0){let _=layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);let mut m=DWRITE_TEXT_METRICS::default();let _=layout.GetMetrics(&mut m);if let Ok(brush)=p.brush(ORANGE){p.target.DrawTextLayout(D2D_POINT_2F{x:14.,y},&layout,&brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);}y+=m.height.max(18.)+6.;}}
             }
-            p.circle(20.,y+10.,3.,0x79bfe8);p.label(if zh{"最近的 Prompt"}else{"Latest prompt"},rect(29.,y,WIDTH-90.,21.),11.,0x9ed7f0,false);y+=23.;
-            let prompt=self.reply_service.as_ref().and_then(|s|s.prompt(id)).filter(|s|!s.trim().is_empty()).unwrap_or_else(||if zh{"暂无可显示的提问"}else{"No prompt available"}.into());
+        }
+        let cached_prompt=self.reply_service.as_ref().and_then(|s|s.prompt(id));
+        let allow_fallback=provider!=crate::provider::Provider::Codex || cached_prompt.is_none();
+        let mut prompt=cached_prompt.filter(|s|!s.trim().is_empty());
+        if prompt.is_none() && allow_fallback && !manager && !row.prompt.trim().is_empty() && (!ag || row.prompt.trim()!=row.label.trim()) {
+            let fallback=if provider==crate::provider::Provider::Codex {crate::prompts::visible_text(&row.prompt)} else {row.prompt.clone()};
+            prompt=(!fallback.is_empty()).then_some(fallback);
+        }
+        if let Some(full)=prompt.or_else(||manager.then(||if zh{"暂无可显示的提问"}else{"No prompt available"}.into())) {
+            let prompt=if manager {full} else {
+                let mut short:String=full.lines().take(4).collect::<Vec<_>>().join("\n").chars().take(540).collect();
+                if short.len()<full.len() {short.push('…');}
+                short
+            };
+            p.circle(20.,y+10.,3.,0x79bfe8);p.label(if zh{"最新提问"}else{"Latest prompt"},rect(29.,y,WIDTH-90.,21.),11.,0x9ed7f0,false);y+=23.;
             if let Ok(layout)=p.layout(&prompt,12.,false,WIDTH-78.,12000.,true,0){let _=layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);let mut m=DWRITE_TEXT_METRICS::default();let _=layout.GetMetrics(&mut m);let h=m.height.max(18.)+12.;p.fill(rect(14.,y,WIDTH-62.,h),0x202d32,4.);if let Ok(brush)=p.brush(TEXT){p.target.DrawTextLayout(D2D_POINT_2F{x:21.,y:y+6.},&layout,&brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);}y+=h+8.;}
+        }
+        if manager || matches!(self.reply_service.as_ref().and_then(|s|s.peek(id)),Some(crate::replies::Preview::Text(_))) {
             p.circle(20.,y+10.,3.,GREEN);p.label(if zh{"最新回复"}else{"Latest reply"},rect(29.,y,WIDTH-90.,21.),11.,GREEN,false);y+=25.;
         }
         for block in blocks {

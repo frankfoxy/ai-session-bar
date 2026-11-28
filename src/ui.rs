@@ -3,6 +3,7 @@ use crate::{
     data::{self, Catalog, Row},
     desktop::{Action, Workers},
     guard, host, now, tags,
+    provider::Provider,
     search::{ranked_matches, ChatSearch, LabelSearch},
     Paths, Settings, Shortcut, State, Stop,
 };
@@ -39,6 +40,12 @@ use windows::{
 mod hover_card;
 #[path = "reset_hover.rs"]
 mod reset_hover;
+#[path = "ag_quota_hover.rs"]
+mod ag_quota_hover;
+#[path = "quota_reset.rs"]
+mod quota_reset;
+#[path = "push_ui.rs"]
+mod push_ui;
 
 const CLASS: PCWSTR = w!("CodexSessionBarRust");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
@@ -54,6 +61,8 @@ const PANEL: u32 = 0x242a2e;
 const TEXT: u32 = 0xe8eef2;
 const MUTED: u32 = 0xa8b8c4;
 const ORANGE: u32 = 0xf5a34b;
+const CLAUDE_BAR_FOREGROUND: u32 = 0xf29a72;
+const CLAUDE_BAR_BACKGROUND: u32 = 0x42332f;
 const MODEL: u32 = 0xffdc91;
 const GREEN: u32 = 0x65d69b;
 const BANKED_NORMAL: u32 = 0x8addb0;
@@ -65,8 +74,10 @@ fn banked_color(reset: Option<f64>, at: f64) -> u32 {
     }
 }
 const NEW_RESULT: u32 = 0x70b7ff;
+const WAITING_MARK: u32 = 0xd9bbfb;
+const STOPPED_MARK: u32 = 0xf2bd75;
 const DETAILS_HEIGHT: i32 = 310;
-const PREFERENCES_HEIGHT: i32 = 720;
+const PREFERENCES_HEIGHT: i32 = 800;
 const RECENT_ROW: i32 = 48;
 const LAYOUT_CACHE_LIMIT: usize = 256;
 const RECENT_TOP: i32 = 48;
@@ -75,6 +86,47 @@ const MANAGER_TOP: f32 = 164.;
 const MANAGER_ROW: f32 = 42.;
 const MANAGER_PAGE: usize = 11;
 const SEARCH_CUE_SUBCLASS: usize = 0x5343;
+thread_local! { static SEARCH_PREVIOUS_LAYOUT: Cell<Option<HKL>> = const { Cell::new(None) }; }
+fn english_keyboard(layouts: &[HKL]) -> Option<HKL> {
+    // LANGID is the low word of HKL; primary language 0x09 is English.
+    layouts.iter().copied().find(|layout| (layout.0 as usize & 0x3ff) == 0x09)
+}
+unsafe fn enter_search_english(hwnd: HWND) {
+    SEARCH_PREVIOUS_LAYOUT.with(|previous| previous.set(None));
+    let current = GetKeyboardLayout(0);
+    let count = GetKeyboardLayoutList(None).clamp(0, 256) as usize;
+    let mut layouts = vec![HKL::default(); count];
+    let loaded = GetKeyboardLayoutList(Some(&mut layouts)).max(0) as usize;
+    layouts.truncate(loaded.min(layouts.len()));
+    if let Some(english) = english_keyboard(&layouts) {
+        if current == english { return; }
+        if ActivateKeyboardLayout(english, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)).is_ok() {
+            SEARCH_PREVIOUS_LAYOUT.with(|previous| previous.set(Some(current)));
+            return;
+        }
+    }
+    // Fallback for systems without an installed English keyboard.
+    let ime = ImmGetContext(hwnd);
+    if !ime.is_invalid() {
+        let mut conversion = IME_CONVERSION_MODE(0);
+        let mut sentence = IME_SENTENCE_MODE(0);
+        if ImmGetConversionStatus(ime, Some(&mut conversion), Some(&mut sentence)).as_bool() {
+            if conversion.0 & IME_CMODE_NATIVE.0 != 0 && !ImmSetConversionStatus(ime, IME_CONVERSION_MODE(conversion.0 & !IME_CMODE_NATIVE.0), sentence).as_bool() {
+                let _ = ImmSetOpenStatus(ime, false);
+            }
+        } else { let _ = ImmSetOpenStatus(ime, false); }
+        let _ = ImmReleaseContext(hwnd, ime);
+    }
+}
+unsafe fn leave_search_english() {
+    SEARCH_PREVIOUS_LAYOUT.with(|previous| {
+        if let Some(old) = previous.take() {
+            let current = GetKeyboardLayout(0);
+            // Do not override an input language the user chose in the field.
+            if english_keyboard(&[current]).is_some() { let _ = ActivateKeyboardLayout(old, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)); }
+        }
+    });
+}
 fn search_cue(kind: usize) -> &'static str {
     match (kind,crate::locale::chinese()) {(2,true)=>"搜索标签 / 拼音…",(2,false)=>"Search tags / pinyin…",(3,true)=>"搜索会话名称 / 拼音…",(3,false)=>"Search chat names / pinyin…",(_,true)=>"搜索会话 / 拼音…",_=>"Search chats / pinyin…"}
 }
@@ -94,6 +146,10 @@ unsafe fn paint_search_cue(hwnd: HWND, dc: HDC, kind: usize) {
 }
 unsafe extern "system" fn search_cue_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, kind: usize) -> LRESULT {
     let result = DefSubclassProc(hwnd, message, wparam, lparam);
+    if kind == 2 || kind == 4 {
+        if message == WM_SETFOCUS { enter_search_english(hwnd); }
+        else if message == WM_KILLFOCUS { leave_search_english(); }
+    }
     match message {
         WM_PAINT => {
             let dc = GetDC(hwnd);
@@ -108,6 +164,20 @@ unsafe extern "system" fn search_cue_proc(hwnd: HWND, message: u32, wparam: WPAR
         _ => {}
     }
     result
+}
+unsafe extern "system" fn tag_input_focus_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _kind: usize) -> LRESULT {
+    let result=DefSubclassProc(hwnd,message,wparam,lparam);
+    match message {
+        WM_SETFOCUS=>enter_search_english(hwnd),
+        WM_KILLFOCUS=>leave_search_english(),
+        WM_NCDESTROY=>{let _=RemoveWindowSubclass(hwnd,Some(tag_input_focus_proc),id);},
+        _=>{}
+    }
+    result
+}
+unsafe fn install_tag_input_focus(hwnd: HWND) -> Result<()> {
+    anyhow::ensure!(SetWindowSubclass(hwnd,Some(tag_input_focus_proc),SEARCH_CUE_SUBCLASS,0).as_bool(),"Cannot install tag input focus handler");
+    Ok(())
 }
 unsafe fn install_search_cue(hwnd: HWND, kind: usize) -> Result<()> {
     anyhow::ensure!(SetWindowSubclass(hwnd, Some(search_cue_proc), SEARCH_CUE_SUBCLASS, kind).as_bool(), "Cannot install search placeholder");
@@ -182,6 +252,11 @@ unsafe fn create_tray_icon() -> Result<HICON> {
 enum Hit {
     Numeric(NumericTarget),
     RecentSort,
+    SourceTag(Provider),
+    ProviderBusy(Provider, String),
+    AntigravityQuota,
+    AntigravityEnabled,
+    ClaudeEnabled,
     RepairPanel,
     RepairScan,
     RepairFilter(usize),
@@ -214,6 +289,13 @@ enum Hit {
     Grip,
     Hide,
     Preferences,
+    PushSettings,
+    PushBack,
+    PushToggle(crate::push::Channel),
+    PushTest(crate::push::Channel),
+    PushEvent(crate::push::Event),
+    PushTitle,
+    PushSave,
     CheckUpdate,
     ProjectHome,
     UpdateAvailable(String),
@@ -241,7 +323,7 @@ enum Hit {
     Recent(String),
     ToggleAgents(String),
     ChatIcon(String),
-    ChatCopy(usize),
+    ChatCopy(ChatCopyAction),
     ChatMenuClose,
     ChatMenuBackground,
     ChooseFixed,
@@ -301,6 +383,18 @@ enum Popup {
     GuardLogs,
 }
 
+struct SourceBitmap {
+    bitmap: ID2D1Bitmap,
+    bounds: D2D_RECT_F,
+}
+
+#[derive(Clone, Copy)]
+enum SourceBadgeStyle {
+    Standard,
+    BarIcon,
+    BarCount,
+}
+
 struct Painter {
     target: ID2D1DCRenderTarget,
     text: IDWriteFactory,
@@ -309,6 +403,9 @@ struct Painter {
     measurements: RefCell<HashMap<(String,u32),f32>>,
     layout_clock: Cell<u64>,
     brushes: RefCell<HashMap<u32,ID2D1SolidColorBrush>>,
+    codex_mask: image::GrayImage,
+    codex_marks: RefCell<HashMap<u32, ID2D1Bitmap>>,
+    antigravity_mark: SourceBitmap,
     chinese: String,
 }
 impl Painter {
@@ -326,6 +423,9 @@ impl Painter {
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
         let target = factory.CreateDCRenderTarget(&props)?;
+        let codex = Self::source_image(include_bytes!("../assets/source-codex.png"))?;
+        let codex_mask = image::GrayImage::from_fn(codex.width(), codex.height(), |x, y| image::Luma([codex[(x, y)][3]]));
+        let antigravity_mark = Self::source_bitmap(&target, include_bytes!("../assets/source-antigravity.png"))?;
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         let text: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let mut collection = None;
@@ -346,8 +446,100 @@ impl Painter {
             measurements: RefCell::new(HashMap::new()),
             layout_clock: Cell::new(0),
             brushes: RefCell::new(HashMap::new()),
+            codex_mask,
+            codex_marks: RefCell::new(HashMap::new()),
+            antigravity_mark,
             chinese,
         })
+    }
+    fn source_image(png: &[u8]) -> Result<image::RgbaImage> {
+        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba8();
+        let (width, height) = image.dimensions();
+        let (mut left,mut top,mut right,mut bottom)=(width,height,0,0);
+        for (x,y,pixel) in image.enumerate_pixels() {
+            if pixel[3] != 0 {
+                left=left.min(x);
+                top=top.min(y);
+                right=right.max(x+1);
+                bottom=bottom.max(y+1);
+            }
+        }
+        anyhow::ensure!(right>left && bottom>top,"Empty provider icon");
+        Ok(image::imageops::crop_imm(&image, left, top, right-left, bottom-top).to_image())
+    }
+    unsafe fn source_bitmap(target: &ID2D1DCRenderTarget, png: &[u8]) -> Result<SourceBitmap> {
+        let image = Self::source_image(png)?;
+        let (width, height) = image.dimensions();
+        let mut pixels=image.into_raw();
+        for rgba in pixels.chunks_exact_mut(4) {
+            rgba.swap(0,2);
+            for i in 0..3 { rgba[i]=(u16::from(rgba[i])*u16::from(rgba[3])/255) as u8; }
+        }
+        let bitmap = Self::create_source_bitmap(target, width, height, &pixels)?;
+        let bounds=rect(0.,0.,width as f32,height as f32);
+        Ok(SourceBitmap {bitmap,bounds})
+    }
+    unsafe fn create_source_bitmap(target: &ID2D1DCRenderTarget, width: u32, height: u32, pixels: &[u8]) -> Result<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        }, dpiX:96., dpiY:96. };
+        Ok(target.CreateBitmap(D2D_SIZE_U { width, height }, Some(pixels.as_ptr().cast()), width*4, &props)?)
+    }
+
+    unsafe fn codex_source_mark(&self, x: f32, y: f32, scale: f32) -> Result<()> {
+        let (mut dx, mut dy) = (96., 96.);
+        self.target.GetDpi(&mut dx, &mut dy);
+        let (sx, sy) = (dx / 96., dy / 96.);
+        let size = (Provider::Codex.mark_size() * scale * sx).round().clamp(10., 64.) as u32;
+        let mut marks = self.codex_marks.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(entry) = marks.entry(size) {
+            let mask = image::imageops::resize(&self.codex_mask, size, size, image::imageops::FilterType::Lanczos3);
+            let pixels: Vec<_> = mask.into_raw().into_iter().flat_map(|alpha| [alpha; 4]).collect();
+            entry.insert(Self::create_source_bitmap(&self.target, size, size, &pixels)?);
+        }
+        let size_px = size as f32;
+        let target = rect(
+            (x * sx - size_px / 2.).round() / sx, (y * sy - size_px / 2.).round() / sy,
+            size_px / sx, size_px / sy,
+        );
+        self.target.DrawBitmap(&marks[&size], Some(&target), 1., D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        Ok(())
+    }
+
+    unsafe fn source_mark(&self, provider: Provider, center_x: f32, center_y: f32, scale: f32, foreground: u32) {
+        let mark=match provider {
+            Provider::Codex => {
+                let _ = self.codex_source_mark(center_x, center_y, scale);
+                return;
+            }
+            Provider::Antigravity => &self.antigravity_mark,
+            Provider::Claude => {
+                let radii = [6.8, 5.9, 6.7, 6.4, 5.5, 6.9, 6.2, 5.6, 6.8, 5.9, 6.7, 5.7];
+                for (spoke, radius) in radii.into_iter().enumerate() {
+                    let angle = spoke as f32 * std::f32::consts::TAU / 12.;
+                    let (sin, cos) = angle.sin_cos();
+                    self.line(center_x,center_y,
+                        center_x+cos*radius*scale,center_y+sin*radius*scale,foreground,1.15);
+                }
+                return;
+            }
+        };
+        let (width,height)=(mark.bounds.right-mark.bounds.left,mark.bounds.bottom-mark.bounds.top);
+        let factor=provider.mark_size()*scale/width.max(height);
+        let (w,h)=(width*factor,height*factor);
+        let destination=rect(center_x-w/2.,center_y-h/2.,w,h);
+        self.target.DrawBitmap(&mark.bitmap,Some(&destination),1.,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,Some(&mark.bounds));
+    }
+
+    unsafe fn source_badge(&self, provider: Provider, bounds: D2D_RECT_F, center_x: f32, style: SourceBadgeStyle) {
+        let (background, foreground) = match (provider, style) {
+            (Provider::Claude, SourceBadgeStyle::BarIcon | SourceBadgeStyle::BarCount) =>
+                (CLAUDE_BAR_BACKGROUND, CLAUDE_BAR_FOREGROUND),
+            _ => (provider.background(), 0xffffff),
+        };
+        self.fill(bounds, background, 5.);
+        let scale = if matches!(style, SourceBadgeStyle::BarCount) { 0.88 } else { 1. };
+        self.source_mark(provider, center_x, (bounds.top + bounds.bottom) / 2., scale, foreground);
     }
     unsafe fn format(&self, size: f32, emoji: bool, text: &str) -> Result<IDWriteTextFormat> {
         let font = if emoji {
@@ -552,6 +744,23 @@ impl Painter {
         } else {
             self.label(&row.status_text(), rect(x - 7., y - 12., 18., 24.), 13.,
                 if row.state == "Failed" { 0xf87171 } else if row.state == "Waiting" { ORANGE } else { MUTED }, false);
+        }
+    }
+    unsafe fn row_attention(&self, row: &Row, x: f32, y: f32) {
+        match row.state.as_str() {
+            "Waiting" => {
+                self.fill(rect(x - 2.6, y - 1., 6.1, 6.), WAITING_MARK, 1.8);
+                for (left, height) in [(-2.6, 4.7), (-1., 6.), (0.6, 5.2), (2.2, 3.9)] {
+                    self.fill(rect(x + left, y - height, 1.3, height + 1.), WAITING_MARK, 0.65);
+                }
+                self.line(x - 4.5, y + 0.1, x - 1.7, y + 3.6, WAITING_MARK, 1.5);
+            }
+            "Stopped" => {
+                self.fill(rect(x - 3., y - 4.5, 2., 9.), STOPPED_MARK, 0.7);
+                self.fill(rect(x + 1., y - 4.5, 2., 9.), STOPPED_MARK, 0.7);
+            }
+            _ if row.newly_completed() => self.circle(x, y, 3., NEW_RESULT),
+            _ => {}
         }
     }
     /// Paint all activity glyphs around the same centre as the adjacent text.
@@ -788,6 +997,10 @@ struct App {
     catalog: Catalog,
     painter: Painter,
     bar: HWND,
+    docked_bars: HashMap<isize, (HWND, Vec<Area>)>,
+    bar_widths: HashMap<isize, (Instant, i32)>,
+    popup_anchor: HWND,
+    bar_context: Cell<Option<isize>>,
     popup: HWND,
     edit: HWND,
     combo: HWND,
@@ -819,16 +1032,33 @@ struct App {
     reply_revision: u64,
     hover_card: hover_card::HoverCard,
     reset_hover: reset_hover::ResetHover,
+    ag_quota_hover: ag_quota_hover::QuotaHover,
     notice_control: Option<crate::reset_notice::Control>,
     notice_alert_due: Instant,
+    quota_reset_tracker: quota_reset::Tracker,
+    push_form: Option<push_ui::Form>,
+    push_service: Option<crate::push::Service>,
+    push_watch: crate::push::Watch,
+    push_reset_tracker: quota_reset::Tracker,
+    push_due: Instant,
     guard_events: Vec<guard::LogEntry>,
     guard_log_error: String,
     capacity_log: bool,
     rows: Vec<Row>,
+    source_filter: crate::antigravity::Filter,
+    docked_host: isize,
+    ag_host_offset: Option<[i32; 2]>,
+    antigravity_revision: u64,
+    claude_revision: u64,
+    claude_command: Option<std::sync::mpsc::Receiver<(bool, anyhow::Result<()>)>>,
+    antigravity_navigation: Option<std::sync::mpsc::Receiver<(String, anyhow::Result<()>)>>,
+    codex_navigation: Option<String>,
+    antigravity_icon_update: Option<std::sync::mpsc::Receiver<(String, anyhow::Result<()>)>>,
     expanded_agents: HashSet<String>,
     recent_rows_at: f64,
     hits: Vec<Area>,
     popup_hits: Vec<Area>,
+    pressed_recent: Option<String>,
     filters: Vec<usize>,
     chat_filters: Vec<usize>,
     chat_search: ChatSearch,
@@ -873,7 +1103,8 @@ struct App {
     hidden: bool,
     host_hidden: bool,
     standalone: bool,
-    drag: Option<(POINT, [i32; 4])>,
+    drag: Option<(HWND, POINT, [i32; 4])>,
+    satellite_offsets: HashMap<isize, [i32; 2]>,
     hover: Option<Hit>,
     list_pointer: Option<(f32,f32)>,
     width: i32,
@@ -887,8 +1118,8 @@ struct App {
     last_diag: Instant,
     last_identity: String,
     ui_language: u16,
-    last_signature: String,
     last_host: Option<[i32; 4]>,
+    last_docked_bar_bounds: Option<[i32; 4]>,
     event: HANDLE,
     testing: bool,
     quit: bool,
@@ -929,11 +1160,13 @@ impl Drop for Tips {
 fn tip_text(hit: &Hit, catalog: &Catalog) -> String {
     match hit {
         Hit::Breakdown(_) => "",
-        Hit::Info(text) | Hit::ResetNotice(text) | Hit::UpdateAvailable(text) => return text.clone(),
+        Hit::Info(text) | Hit::ResetNotice(text) | Hit::UpdateAvailable(text) | Hit::ProviderBusy(_,text) => return text.clone(),
+        Hit::SourceTag(provider) => return provider.label().into(),
+        Hit::AntigravityQuota => "Antigravity model quotas",
+        Hit::AntigravityEnabled => return if crate::locale::chinese(){"读取 Antigravity 桌面会话。更换会话图标时，通过 Antigravity 将 Emoji 加到标题开头。"}else{"Read Antigravity Desktop conversations. Changing a chat icon adds an emoji to its title through Antigravity."}.into(),
+        Hit::ClaudeEnabled => "Claude Desktop local Code sessions",
         Hit::Icon | Hit::ChatIcon(_) => "Change chat icon",
-        Hit::ChatCopy(0) => "Copy a link to this chat",
-        Hit::ChatCopy(1) => "Copy the conversation text as Markdown",
-        Hit::ChatCopy(_) => "Copy the chat working directory",
+        Hit::ChatCopy(action) => action.label(),
         Hit::ChatMenuClose => "Close menu · keep the chat list open",
         Hit::ChatMenuBackground => "Chat copy actions",
         Hit::Title => "Recent chats",
@@ -943,6 +1176,8 @@ fn tip_text(hit: &Hit, catalog: &Catalog) -> String {
         Hit::Grip => "Drag session bar",
         Hit::Hide => "Hide to tray · restore from the tray icon or recent-chats shortcut",
         Hit::Preferences => "Settings · list size, shortcut and extensions",
+        Hit::PushSettings | Hit::PushBack | Hit::PushToggle(_) | Hit::PushTest(_)
+        | Hit::PushEvent(_) | Hit::PushTitle | Hit::PushSave => return String::new(),
         Hit::Numeric(_)=>"Click to enter a value · Enter applies · Escape cancels",
         Hit::RecentSort=>"Sort: recent use, disk space, total duration · click to change",
         Hit::RepairPanel=>"Session Manager · filter, clean and repair",
@@ -972,7 +1207,7 @@ fn tip_text(hit: &Hit, catalog: &Catalog) -> String {
         Hit::ReduceThreshold(_)=>"Adjust the minimum size for batch compression",
         Hit::CheckUpdate => "Check GitHub for updates now · show an icon when an update is available",
         Hit::ProjectHome=>"Open Codex Session Bar on GitHub",
-        Hit::ResetNoticeEnabled => "Follow published Codex reset announcements · selected source only",
+        Hit::ResetNoticeEnabled => "Follow public reset announcements",
         Hit::ResetNoticeInterval(_) => "Announcement check interval · 1–60 minutes · changes apply immediately",
         Hit::CapacityRetryEnabled=>"Automatically append a continuation only after the latest turn fails because the model is at capacity",
         Hit::CapacityRetryInterval(_)=>"Capacity retry delay · 1–300 seconds · default 5 seconds",
@@ -1095,6 +1330,7 @@ impl App {
         )?;
         let hover_card = hover_card::HoverCard::new(popup)?;
         let reset_hover = reset_hover::ResetHover::new(bar)?;
+        let ag_quota_hover = ag_quota_hover::QuotaHover::new(bar)?;
         let event = if testing {
             HANDLE::default()
         } else {
@@ -1106,6 +1342,7 @@ impl App {
             )?
         };
         let custom_tags = tags::Custom::load(&paths);
+        let quota_reset_tracker = if testing { quota_reset::Tracker::default() } else { quota_reset::Tracker::load(&paths) };
         let mut app = Self {
             numeric_edit: HWND::default(), numeric_target: None, numeric_original: None,
             recent_sort: 0,
@@ -1120,6 +1357,10 @@ impl App {
             catalog,
             painter,
             bar,
+            docked_bars: HashMap::new(),
+            bar_widths: HashMap::new(),
+            popup_anchor: HWND::default(),
+            bar_context: Cell::new(None),
             popup,
             edit: HWND::default(),
             combo: HWND::default(),
@@ -1151,18 +1392,35 @@ impl App {
             reply_revision: 0,
             hover_card,
             reset_hover,
+            ag_quota_hover,
             notice_control: None,
             notice_alert_due:Instant::now(),
+            quota_reset_tracker,
+            push_form: None,
+            push_service: None,
+            push_watch: crate::push::Watch::default(),
+            push_reset_tracker: quota_reset::Tracker::default(),
+            push_due: Instant::now(),
             guard_events: Vec::new(),
             guard_log_error: String::new(),
             capacity_log: false,
             popup_layout: None,
             popup_layout_batch: false,
             rows: Vec::new(),
+            source_filter: Default::default(),
+            docked_host: 0,
+            ag_host_offset: None,
+            antigravity_revision: 0,
+            claude_revision: 0,
+            claude_command: None,
+            antigravity_navigation: None,
+            codex_navigation: None,
+            antigravity_icon_update: None,
             expanded_agents: HashSet::new(),
             recent_rows_at: -1.,
             hits: Vec::new(),
             popup_hits: Vec::new(),
+            pressed_recent: None,
             filters,
             chat_filters: Vec::new(),
             chat_search: ChatSearch::default(),
@@ -1206,6 +1464,7 @@ impl App {
             host_hidden: false,
             standalone: false,
             drag: None,
+            satellite_offsets: HashMap::new(),
             hover: None,
             list_pointer: None,
             width: 650,
@@ -1217,8 +1476,8 @@ impl App {
             last_diag: Instant::now(),
             last_identity: String::new(),
             ui_language:crate::locale::status().0,
-            last_signature: String::new(),
             last_host: None,
+            last_docked_bar_bounds: None,
             event,
             testing,
             quit: false,
@@ -1268,7 +1527,7 @@ impl App {
         let minimum=(TAG_CLOUD_TOP+44.+3.*(28.+32.)) as i32;
         if self.testing { return (RECENT_FRAME + requested * row).max(minimum); }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let monitor = MonitorFromWindow(self.bar, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromWindow(self.anchor(), MONITOR_DEFAULTTONEAREST);
         let available = if GetMonitorInfoW(monitor, &mut info).as_bool() {
             ((info.rcWork.bottom - info.rcWork.top) as f32 / self.dpi) as i32 - 16
         } else { RECENT_FRAME + requested * row };
@@ -1311,11 +1570,12 @@ impl App {
     }
     unsafe fn change_notice_source(&mut self) {
         let index=SendMessageW(self.combo,CB_GETCURSEL,WPARAM(0),LPARAM(0)).0;
+        let Some(&source)=crate::reset_notice::Source::ALL.get(index as usize) else { return };
         let mut config=self.settings.reset_notice.clone();
-        config.source=if index==1{crate::reset_notice::Source::CodexResets}else{crate::reset_notice::Source::Divin};
+        config.source=source;
         if let Err(error)=self.set_reset_notice(config){
             self.preferences_note=format!("Could not save: {error}");
-            let previous=usize::from(self.settings.reset_notice.source==crate::reset_notice::Source::CodexResets);
+            let previous=self.settings.reset_notice.source.index();
             let _=SendMessageW(self.combo,CB_SETCURSEL,WPARAM(previous),LPARAM(0));
         }
     }
@@ -1365,10 +1625,130 @@ impl App {
     }
     fn identity(&self, live: &crate::Shared) -> String {
         if live.auto_thread {
+            if let Some(window) = live.codex_windows.iter().find(|window| window.hwnd == self.context_host()) {
+                return window.conversation.clone().unwrap_or_default();
+            }
             live.view.clone().unwrap_or_default()
         } else {
             live.fixed_thread.clone()
         }
+    }
+    fn active_provider(&self, live: &crate::Shared) -> Provider {
+        Self::provider_at(live, self.context_host())
+    }
+
+    fn public_reset_view<'a>(&self, live: &'a crate::Shared, provider: Provider) -> Option<&'a crate::reset_notice::View> {
+        if !self.settings.reset_notice.enabled {
+            return None;
+        }
+        match provider {
+            Provider::Codex => Some(&live.reset_notice),
+            Provider::Antigravity => live.reset_notice.antigravity.as_deref(),
+            Provider::Claude => None,
+        }
+    }
+
+    fn codex_label<'a>(&self, live: &'a crate::Shared) -> &'a str {
+        live.codex_windows.iter().find(|window| window.hwnd == self.context_host())
+            .map_or(&live.view_label, |window| &window.label)
+    }
+
+    fn ag_desktop<'a>(&self, live: &'a crate::Shared) -> Option<&'a crate::antigravity::Desktop> {
+        Self::antigravity_at(live, self.context_host())
+    }
+
+    fn ag_bar_model<'a>(&self, live: &'a crate::Shared) -> Option<&'a str> {
+        let desktop = self.ag_desktop(live)?;
+        let row = desktop.conversation.as_ref()
+            .and_then(|id| live.antigravity.rows.iter().find(|row| &row.id == id));
+        crate::antigravity::conversation_model(Some(desktop), row)
+    }
+
+    fn claude_desktop<'a>(&self, live: &'a crate::Shared) -> Option<&'a crate::claude::Desktop> {
+        live.claude.desktops.iter().find(|desktop| desktop.hwnd == self.context_host())
+    }
+
+    fn source_available(live: &crate::Shared, provider: Provider) -> bool {
+        match provider {
+            Provider::Codex => true,
+            Provider::Antigravity => live.antigravity.available,
+            Provider::Claude => live.claude.available,
+        }
+    }
+
+    fn bar_providers(&self, live: &crate::Shared) -> impl Iterator<Item = Provider> {
+        let codex = unsafe { host::bounds(live.host).is_some() };
+        let ag = live.antigravity_enabled && unsafe { host::bounds(live.antigravity_desktop.hwnd).is_some() };
+        let claude = live.claude_enabled && !live.claude.desktops.is_empty();
+        Provider::ALL.into_iter().filter(move |provider| match provider {
+            Provider::Codex => codex, Provider::Antigravity => ag, Provider::Claude => claude,
+        })
+    }
+
+    fn displays_both_providers(&self, live: &crate::Shared) -> bool {
+        self.bar_providers(live).count() > 1
+    }
+
+    fn display_conversation(&self, live: &crate::Shared) -> String {
+        match self.active_provider(live) {
+            Provider::Antigravity => self.ag_desktop(live).and_then(|desktop| desktop.conversation.clone()).unwrap_or_default(),
+            Provider::Claude => self.claude_desktop(live).and_then(|desktop| desktop.conversation.clone()).unwrap_or_default(),
+            Provider::Codex => self.identity(live),
+        }
+    }
+
+    unsafe fn update_docked_host(&mut self, live: &crate::Shared) {
+        if self.testing || self.drag.is_some() { return; }
+        let ag=live.antigravity_desktop.hwnd;
+        let codex=if host::bounds(live.host).is_some() { live.host } else {0};
+        let ag=if live.antigravity_enabled && host::bounds(ag).is_some() { ag } else {0};
+        self.docked_host = [codex, ag].into_iter().find(|&host| host != 0)
+            .or_else(|| live.claude.desktops.first().map(|desktop| desktop.hwnd)).unwrap_or_default();
+    }
+
+    fn provider_busy(&self, live: &crate::Shared, provider: Provider) -> (Option<usize>, bool, String) {
+        let zh=crate::locale::chinese();
+        if provider == Provider::Claude {
+            let busy = live.claude.rows.iter().filter(|row| row.state == "Busy").count();
+            let waiting = live.claude.rows.iter().filter(|row| row.state == "Waiting").count();
+            return if live.claude.desktops.is_empty() {
+                (None, false, if zh {"Claude · 活动暂不可用"} else {"Claude · Activity unavailable"}.into())
+            } else {
+                (Some(busy), false, if zh {format!("Claude · {busy} 个运行中 · {waiting} 个等待")}
+                    else {format!("Claude · {busy} running · {waiting} waiting")})
+            };
+        }
+        if provider==Provider::Antigravity {
+            let (busy, waiting, new)=live.antigravity.counts();
+            let count=live.antigravity.available.then_some(busy);
+            let tooltip=if count.is_none() {
+                if zh {"Antigravity · 运行状态暂不可用"} else {"Antigravity · Activity unavailable"}.into()
+            } else if zh {format!("Antigravity · {busy} 个运行中 · {waiting} 个等待 · {new} 个新完成")}
+            else {format!("Antigravity · {busy} running · {waiting} waiting · {new} newly completed")};
+            (count,false,tooltip)
+        } else {
+            let stale=live.recent.stale || now()-live.recent.loaded_at>self.settings.refresh.fallback_secs as f64+10.;
+            let count=live.recent.busy_count;
+            let suffix=if stale {if zh{" · 数据可能已过期"}else{" · Stale data"}}
+                else if !live.recent.error.is_empty() {if zh{" · 部分会话状态暂不可用"}else{" · Some chat statuses are unavailable"}}
+                else {""};
+            let status=crate::locale::text("Busy");
+            (count,stale,format!("Codex · {status} {}{suffix}",count.map(|n|n.to_string()).unwrap_or_else(||"—".into())))
+        }
+    }
+
+    fn displayed_new_results(&self, live: &crate::Shared) -> usize {
+        match self.active_provider(live) {
+            Provider::Codex => live.recent.new_result_count(),
+            Provider::Antigravity => live.antigravity.counts().2,
+            Provider::Claude => live.claude.rows.iter().filter(|row| row.newly_completed()).count(),
+        }
+    }
+
+    unsafe fn busy_chip_width(&self, text:&str)->f32 { self.painter.width(text,11.)+29. }
+
+    fn busy_count_text(count:Option<usize>,stale:bool)->String {
+        count.map(|n|format!("{n}{}",if stale{"*"}else{""})).unwrap_or_else(||"—".into())
     }
     fn current<'a>(&self, live: &'a crate::Shared) -> Option<&'a data::Snapshot> {
         live.snapshot
@@ -1380,24 +1760,67 @@ impl App {
         let id=self.identity(live);
         if !id.is_empty() {return rows.iter().find(|row|row.id==id);}
         if !live.auto_thread {return None;}
-        let title=data::visible_chat_title(&live.view_label)?;
+        let title=data::visible_chat_title(self.codex_label(live))?;
         let title=self.catalog.strip(&title).trim();
         let mut matching=rows.iter().filter(|row|self.catalog.strip(&row.label).trim()==title);
         let row=matching.next()?;
         if matching.any(|other|other.id!=row.id){None}else{Some(row)}
     }
-    fn bar_usage(&self, live: &crate::Shared)->(Option<u64>,Option<f64>,bool) {
+    fn session_icon(&self, id: &str, label: &str) -> String {
+        let icon = self.catalog.icon(label);
+        if icon.is_empty() && crate::antigravity::id(id).is_some() {
+            self.custom_tags.antigravity_icons.get(id).cloned().unwrap_or_default()
+        } else {
+            icon
+        }
+    }
+
+    fn current_icon_target(&self, live: &crate::Shared) -> Option<(String, String)> {
+        if self.active_provider(live) == Provider::Claude {
+            let desktop = self.claude_desktop(live)?;
+            return Some((desktop.conversation.clone()?, desktop.label.clone()));
+        }
+        if self.active_provider(live)==Provider::Antigravity {
+            let desktop = self.ag_desktop(live)?;
+            let id=desktop.conversation.as_ref()?;
+            let title=&desktop.label;
+            let label=if title.is_empty() {
+                live.antigravity.rows.iter().find(|row|row.id==*id).map(|row|row.label.as_str()).unwrap_or("Untitled chat")
+            } else { title };
+            return Some((id.clone(),label.to_owned()));
+        }
+        if let Some(current)=self.current(live) { return Some((current.id.clone(),current.label.clone())); }
+        if let Some(row)=self.current_row(live) { return Some((row.id.clone(),row.label.clone())); }
+        let id=self.identity(live);
+        if id.is_empty() { return None; }
+        let label=data::visible_chat_title(self.codex_label(live)).filter(|_|live.auto_thread).unwrap_or_else(||"Untitled chat".into());
+        Some((id,label))
+    }
+    fn bar_usage(&self, live: &crate::Shared)->(Option<u64>,Option<f64>,Option<f64>,bool) {
         let current=self.current(live);let row=self.current_row(live);
         if current.is_some() || row.is_some() || !self.identity(live).is_empty()
-            || (live.auto_thread && data::visible_chat_title(&live.view_label).is_some()) {
-            (current.and_then(|s|s.tokens()).or_else(||row.and_then(|r|r.tokens)),
-                current.and_then(|s|s.rate()).or_else(||row.filter(|r|r.state=="Busy").and_then(|r|r.rate())),false)
-        } else {live.recent.totals()}
+            || (live.auto_thread && data::visible_chat_title(self.codex_label(live)).is_some()) {
+            let live_rate = match current {
+                Some(snapshot) => snapshot.rate(),
+                None => row.filter(|r| r.state == "Busy").and_then(Row::rate),
+            };
+            (current.and_then(data::Snapshot::tokens).or_else(||row.and_then(|r|r.tokens)),
+                live_rate, current.and_then(|s| s.previous_tps).or_else(|| row.and_then(|r| r.previous_tps)), false)
+        } else {
+            let (tokens, rate, partial) = live.recent.totals();
+            (tokens, rate, None, partial)
+        }
     }
     fn bar_activity(&self, live: &crate::Shared) -> Option<(String,String)> {
-        let row=self.current_row(live)?;
+        let provider = self.active_provider(live);
+        let row = match provider {
+            Provider::Codex => self.current_row(live),
+            Provider::Antigravity => self.ag_desktop(live).and_then(|desktop| desktop.conversation.as_ref())
+                .and_then(|id| live.antigravity.rows.iter().find(|r| &r.id == id)),
+            Provider::Claude => self.claude_row(live),
+        }?;
         if !matches!(row.state.as_str(),"Busy"|"Waiting"|"Failed"|"Stopped"|"Done") { return None; }
-        let snap=self.current(live);
+        let snap = (provider == Provider::Codex).then(|| self.current(live)).flatten();
         let activity=snap.map(|s|&s.activity).unwrap_or(&row.activity);
         let start=snap.and_then(|s|s.turn.started_at).or(row.started_at);
         let zh=crate::locale::chinese();
@@ -1405,10 +1828,35 @@ impl App {
         Some((activity.label(&row.state,start,now(),false,threshold).into(),activity.detail(&row.state,start,now(),zh,threshold)))
     }
     unsafe fn bar_text(&self, live: &crate::Shared) -> (String, String, String, String, String) {
+        let provider=self.active_provider(live);
+        if provider == Provider::Claude {
+            let desktop = self.claude_desktop(live);
+            let label = desktop.map(|d| d.label.as_str()).filter(|s| !s.is_empty()).unwrap_or("Claude Desktop");
+            let (count, _, _) = self.provider_busy(live, provider);
+            let busy = count.map(|n| format!("{} {n}", if n > 0 { "●" } else { "○" })).unwrap_or_else(|| "—".into());
+            return (
+                self.catalog.icon(label), self.catalog.strip(label).into(), busy,
+                desktop.and_then(|d| d.totals.clone()).unwrap_or_else(|| "—".into()),
+                desktop.and_then(|d| d.speed.clone()).unwrap_or_else(|| "--/-- t/s".into()),
+            );
+        }
+        if provider==Provider::Antigravity {
+            let (count,_,_)=self.provider_busy(live,provider);
+            let desktop = self.ag_desktop(live);
+            let label = desktop.map_or("", |desktop| desktop.label.as_str());
+            let title=if label.is_empty() {crate::locale::text("Recent chats").into_owned()}
+                else {self.catalog.strip(label).into()};
+            let icon=desktop.and_then(|desktop| desktop.conversation.as_deref()).map(|id|self.session_icon(id,label)).unwrap_or_default();
+            let busy=count.map(|n|format!("{} {n}",if n>0{"●"}else{"○"})).unwrap_or_else(||"—".into());
+            let metrics = self.ag_metrics(live);
+            let tokens = data::compact(metrics.and_then(|metrics| metrics.output));
+            let speed = metrics.map(|metrics| metrics.speed_label()).unwrap_or_default();
+            return (icon,title,busy,tokens,speed);
+        }
         let current = self.current(live);
         let visible = live
             .auto_thread
-            .then(|| data::visible_chat_title(&live.view_label))
+            .then(|| data::visible_chat_title(self.codex_label(live)))
             .flatten();
         let title = current
             .map(|s| self.catalog.strip(&s.label).to_string())
@@ -1437,16 +1885,28 @@ impl App {
                 )
             })
             .unwrap_or("Connecting…".into());
-        let (tokens, rate, partial) = self.bar_usage(live);
+        let (tokens, rate, previous_rate, partial) = self.bar_usage(live);
         let tok = format!(
             "{}{}",
             data::compact(tokens),
             if partial && tokens.is_some() { "*" } else { "" }
         );
-        let speed = rate
-            .map(|v| format!("{v:.1}{} t/s", if partial { "*" } else { "" }))
-            .unwrap_or("— t/s".into());
+        let speed = data::format_rates(rate, previous_rate, partial);
         (icon, title, crate::locale::text(&busy).into_owned(), tok, speed)
+    }
+
+    fn claude_row<'a>(&self, live: &'a crate::Shared) -> Option<&'a Row> {
+        let id = self.claude_desktop(live)?.conversation.as_ref()?;
+        live.claude.rows.iter().find(|row| &row.id == id)
+    }
+
+    fn ag_metrics<'a>(&self, live: &'a crate::Shared) -> Option<&'a crate::antigravity::metrics::Presentation> {
+        let chat = self.ag_desktop(live)?.conversation.as_ref()?;
+        live.antigravity_metrics.get(chat)
+    }
+
+    fn claude_quota<'a>(&self, live: &'a crate::Shared) -> &'a [crate::claude::Usage] {
+        self.claude_desktop(live).map_or(&[], |desktop| &desktop.usage)
     }
     unsafe fn render(&self, kind: Option<Popup>, width: f32, height: f32) -> Vec<Area> {
         let p = &self.painter;
@@ -1475,35 +1935,67 @@ impl App {
             None => {
                 let (icon, title, busy, tok, speed) = self.bar_text(&live);
                 let current = self.current(&live);
+                let provider=self.active_provider(&live);
+                let both=self.displays_both_providers(&live);
+                if provider == Provider::Claude && width + 0.5 < self.measure_bar_with(&live) as f32 {
+                    let badge = rect(3., 6., 22., 22.);
+                    p.source_badge(provider, badge, 14., SourceBadgeStyle::BarIcon);
+                    area(Hit::Title, rect(0., 0., width, 34.));
+                    if width >= 72. {
+                        let tw = (width-60.).max(8.);
+                        p.label(&title, rect(31.,2.,tw,30.),11.,TEXT,false);
+                        area(Hit::Preferences,rect(width-25.,3.,24.,28.));
+                        p.settings_gear(width-20.,8.,0.8,MUTED);
+                    }
+                    return hits;
+                }
                 let mut x = 6.;
-                area(Hit::Icon, rect(x, 3., 28., 28.));
-                p.label(&icon, rect(x + 2., 3., 28., 27.), 19., TEXT, true);
+                if self.current_icon_target(&live).is_some() {
+                    area(Hit::Icon, rect(x, 3., 28., 28.));
+                    if icon.is_empty() {
+                        p.border(rect(x+6.,10.,14.,14.),MUTED,4.);
+                        p.line(x+10.,17.,x+16.,17.,MUTED,1.2);
+                        p.line(x+13.,14.,x+13.,20.,MUTED,1.2);
+                    }
+                }
+                if !icon.is_empty() {p.label(&icon, rect(x + 2., 3., 28., 27.), 19., TEXT, true);}
                 x += 34.;
                 let tw = (p.width(&title, 12.) + 4.).clamp(64., 190.);
                 area(Hit::Title, rect(x, 2., tw, 30.));
                 p.label(&title, rect(x, 2., tw, 30.), 12., TEXT, false);
                 x += tw;
-                let new_results = live.recent.new_result_count();
-                if new_results > 0 {
+                let new_results = self.displayed_new_results(&live);
+                if new_results > 0 && provider != Provider::Claude {
                     area(Hit::NewResults(new_results), rect(x, 2., 14., 30.));
                     p.circle(x + 7., 17., 3.3, NEW_RESULT);
                     x += 14.;
                 }
                 x += 6.;
-                let sw = p.width(&busy, 12.) + 2.;
-                area(Hit::Info(format!("{}: {}{}{}", crate::locale::text("Busy"), live.recent.busy_count.map(|n|n.to_string()).unwrap_or_else(||"—".into()), if live.recent.stale { if crate::locale::chinese(){" · 数据可能已过期"}else{" · Stale data"} } else {""},if !live.recent.stale&&!live.recent.error.is_empty(){if crate::locale::chinese(){" · 部分会话状态暂不可用"}else{" · Some chat statuses are unavailable"}}else{""})), rect(x, 2., sw, 30.));
-                p.label(
-                    &busy,
-                    rect(x, 2., sw, 30.),
-                    12.,
-                    if live.recent.busy_count.is_some_and(|n| n > 0) {
-                        ORANGE
-                    } else {
-                        MUTED
-                    },
-                    false,
-                );
-                x += sw + 8.;
+                if both {
+                    for source in self.bar_providers(&live) {
+                        let (count,stale,detail)=self.provider_busy(&live,source);
+                        let number=Self::busy_count_text(count,stale);
+                        let width=self.busy_chip_width(&number);
+                        let r=rect(x,6.,width,22.);
+                        area(Hit::ProviderBusy(source,detail),r);
+                        p.source_badge(source,r,x+12.,SourceBadgeStyle::BarCount);
+                        let tone = if count.is_some_and(|n|n>0) { ORANGE } else { MUTED };
+                        p.label(&number,rect(x+23.,6.,width-26.,22.),11.,tone,false);
+                        x+=width+5.;
+                    }
+                } else {
+                    let (count,_,detail)=self.provider_busy(&live,provider);
+                    let sw=p.width(&busy,12.)+2.;
+                    area(Hit::Info(detail),rect(x,2.,sw,30.));
+                    p.label(&busy,rect(x,2.,sw,30.),12.,if count.is_some_and(|n|n>0){ORANGE}else{MUTED},false);
+                    x+=sw+8.;
+                }
+                if new_results > 0 && provider == Provider::Claude {
+                    area(Hit::NewResults(new_results), rect(x, 2., 14., 30.));
+                    p.circle(x + 7., 17., 3.3, NEW_RESULT);
+                    x += 14.;
+                }
+                if provider==Provider::Codex {
                 let elapsed = current
                     .and_then(|s| {
                         s.turn.started_at.map(|start| {
@@ -1514,6 +2006,7 @@ impl App {
                 let ew = p.width(&elapsed, 11.).max(35.);
                 p.label(&elapsed, rect(x, 2., ew, 30.), 11., MUTED, false);
                 x += ew + 4.;
+                }
                 area(Hit::Grip, rect(x, 2., 18., 30.));
                 for dx in [6., 11.] {
                     for dy in [12., 17., 22.] {
@@ -1521,15 +2014,98 @@ impl App {
                     }
                 }
                 x += 22.;
-                for text in [&tok, &speed] {
+                if matches!(provider, Provider::Codex | Provider::Claude) {
+                for (text, is_speed) in [(&tok, false), (&speed, true)] {
                     let w = p.width(text, 11.) + 2.;
                     p.label(text, rect(x, 2., w, 30.), 11., MUTED, false);
+                    if is_speed {
+                        let label = if crate::locale::chinese() {
+                            "输出词元/秒 · 最近采样速率 / 上一轮完成回合平均"
+                        } else {
+                            "Output tokens/sec · Latest sampled rate / Last completed turn average"
+                        };
+                        area(Hit::Info(label.into()), rect(x, 2., w, 30.));
+                    }
                     x += w + 8.;
+                }
                 }
                 if let Some((label,detail))=self.bar_activity(&live) {
                     area(Hit::Info(detail),rect(x,2.,20.,30.));
                     p.activity_icon(&label,x+9.,17.,false);x+=24.;
                 }
+                if provider == Provider::Antigravity {
+                    let zh = crate::locale::chinese();
+                    if let Some(metrics) = self.ag_metrics(&live) {
+                        if metrics.output.is_some() {
+                            let w = p.width(&tok,11.) + 2.;
+                            p.label(&tok, rect(x,2.,w,30.),11.,MUTED,false);
+                            area(Hit::Info(if zh {"最近一次完成的模型调用 · 输出词元"}else{"Last completed model call · Output tokens"}.into()),rect(x,2.,w,30.));
+                            x += w + 8.;
+                        }
+                        if !speed.is_empty() {
+                            let w = p.width(&speed,11.) + 2.;
+                            p.label(&speed,rect(x,2.,w,30.),11.,MUTED,false);
+                            area(Hit::Info(if zh {"实时输出词元/秒"} else {"Live output tokens/sec"}.into()),rect(x,2.,w,30.));
+                            x += w + 8.;
+                        }
+                    }
+                    if let Some(selected) = self.ag_bar_model(&live) {
+                        let model = crate::antigravity::short_model_label(selected);
+                        let w = p.width(&model,11.) + 2.;
+                        p.model_label(&model,rect(x,2.,w,30.),11.);
+                        let label = if zh { "会话模型" } else { "Conversation model" };
+                        let mut detail = format!("{label} · {selected}");
+                        if let Some(hint) = self.ag_desktop(&live)
+                            .and_then(|desktop| desktop.selected_model.as_ref())
+                            .and_then(|model| model.effect_hint.as_deref())
+                        {
+                            let hint = if zh && hint.trim_end_matches('.') == crate::antigravity::NEXT_TURN_MODEL_HINT {
+                                "此模型用于 /btw 和本轮结束后发送的消息。"
+                            } else { hint };
+                            detail.push('\n');
+                            detail.push_str(hint);
+                        }
+                        area(Hit::Info(detail),rect(x,2.,w,30.));
+                        x += w + 8.;
+                    }
+                    let width = ag_quota_hover::SUMMARY_WIDTH;
+                    area(Hit::AntigravityQuota, rect(x, 2., width, 30.));
+                    p.ag_quota_summary(&live.antigravity_quota, x);
+                    x += width;
+                }
+                if provider == Provider::Claude {
+                    if let Some(row) = self.claude_row(&live) {
+                        let model = row.execution.short();
+                        if !model.is_empty() {
+                            let width = p.width(&model, 11.) + 2.;
+                            p.model_label(&model, rect(x, 2., width, 30.), 11.);
+                            area(Hit::Info(row.execution.tooltip()), rect(x, 2., width, 30.));
+                            x += width + 8.;
+                        }
+                    }
+                    let quota = self.claude_quota(&live);
+                    use crate::antigravity::quota::Window;
+                    for (index, window) in [Window::FiveHours, Window::Weekly].into_iter().enumerate() {
+                        let period = window.label();
+                        let usage = quota.iter().find(|usage| usage.period == period);
+                        let remaining = usage.map(|usage| f64::from(usage.remaining) / 100.);
+                        let reset = usage.zip(window.seconds()).and_then(|(usage, seconds)| usage.reset_fraction(seconds));
+                        p.compact_quota_row(x, index, period, remaining, reset, usage.is_some_and(|usage| usage.stale));
+                        let detail = usage.map(|usage| {
+                            if usage.stale {
+                                format!("{} · {}", usage.detail, if crate::locale::chinese() {"上次读取"} else {"Last reported"})
+                            } else { usage.detail.clone() }
+                        }).unwrap_or_else(|| {
+                            if crate::locale::chinese() { format!("Claude Desktop 暂未提供 {period} 额度") }
+                            else { format!("Claude Desktop {period} quota unavailable") }
+                        });
+                        let row_height = ag_quota_hover::SUMMARY_ROW_HEIGHT;
+                        let y = ag_quota_hover::SUMMARY_ROW_TOP + index as f32 * row_height;
+                        area(Hit::Info(detail), rect(x, y, ag_quota_hover::SUMMARY_WIDTH, row_height));
+                    }
+                    x += ag_quota_hover::SUMMARY_WIDTH;
+                }
+                if provider==Provider::Codex {
                 if let Some(s) = current {
                     let model = s.execution.short();
                     if !model.is_empty() {
@@ -1630,15 +2206,30 @@ impl App {
                         x += w + 8.;
                     }
                 }
-                if self.settings.reset_notice.enabled {
-                    let (bell,text)=live.reset_notice.badge(now(),crate::locale::chinese());
+                }
+                if let Some(view) = self.public_reset_view(&live, provider) {
+                    let (bell,text)=view.badge(now(),crate::locale::chinese());
                     let color=match bell {crate::reset_notice::Bell::Upcoming=>ORANGE,crate::reset_notice::Bell::Reset=>GREEN,_=>MUTED};
                     let w=if !text.is_empty(){p.width(&text,11.)+30.}else{24.};
                     if bell!=crate::reset_notice::Bell::Neutral {p.fill(rect(x-3.,5.,w+4.,24.),if bell==crate::reset_notice::Bell::Reset {0x254136}else{0x44321f},5.);}
-                    area(Hit::ResetNotice(live.reset_notice.tooltip(now(),crate::locale::chinese())),rect(x-3.,2.,w+4.,30.));
+                    area(Hit::ResetNotice(view.tooltip(now(),crate::locale::chinese())),rect(x-3.,2.,w+4.,30.));
                     p.notice_bell_scaled(x+2.,8.,color,0.8);
                     if !text.is_empty(){p.label(&text,rect(x+25.,2.,w-25.,30.),11.,color,false);}
                     x+=w+9.;
+                }
+                let at = now();
+                let resets = quota_reset::upcoming(&live, provider, self.claude_quota(&live), at);
+                if let Some(reset) = resets.first() {
+                    let width = quota_reset::BADGE_WIDTH - 5.;
+                    let r = rect(x, 5., width, 24.);
+                    let tone = ORANGE;
+                    p.fill(r, 0x44321f, 5.);
+                    p.border(rect(x+5., 12., 10., 10.), tone, 5.);
+                    p.line(x+10.,14.,x+10.,17.,tone,1.);
+                    p.line(x+10.,17.,x+12.,18.,tone,1.);
+                    p.label(&reset.countdown(at), rect(x+18., 2., width-18., 30.), 11., tone, false);
+                    area(Hit::Info(quota_reset::tooltip(&resets, at, crate::locale::chinese())), r);
+                    x += quota_reset::BADGE_WIDTH;
                 }
                 if live.updater.available() {
                     let hit=Hit::UpdateAvailable(live.updater.badge_tip(crate::locale::chinese()));
@@ -1815,9 +2406,9 @@ impl App {
                         p.label(
                             &if busy {
                                 format!(
-                                    "{} TOK  ·  {} t/s",
+                                    "{} TOK  ·  {}",
                                     data::compact(row.tokens),
-                                    row.rate().map(|v| format!("{v:.1}")).unwrap_or("—".into())
+                                    data::format_rates(row.rate(), row.previous_tps, false)
                                 )
                             } else {
                                 format!(
@@ -1836,9 +2427,7 @@ impl App {
                     if selected {
                         p.ui_label("✓", rect(width - 39., y + 3., 20., 34.), 14., GREEN, false);
                     }
-                    if row.newly_completed() {
-                        p.circle(20., y + 20., 3., NEW_RESULT);
-                    }
+                    p.row_attention(row, 20., y + 20.);
                 }
                 if self.chat_filters.is_empty() {
                     p.ui_label(
@@ -2077,6 +2666,7 @@ impl App {
                 p.action_icon(&folder, width - 48., height - 36.);
             }
             Some(Popup::Preferences) => {
+                if self.push_form.is_some() { return self.draw_push_settings(width); }
                 let draft = self.preferences_draft.as_ref().unwrap_or(&self.settings);
                 if self.preferences_guard {return self.draw_guard_preferences(width,height);}
                 if self.preferences_advanced {
@@ -2261,12 +2851,46 @@ impl App {
                     else{format!("Capacity error · continue after {}s\nOnce per failed turn\n{}",self.settings.capacity_retry.delay_secs,live.capacity_retry.last_error)};
                 let help=if live.capacity_retry.probe_error.is_empty(){help}else{format!("{help}\n{}",live.capacity_retry.probe_error)};
                 area(Hit::Info(help),rect(18.,644.,width-36.,27.));
-                p.fill(rect(16.,681.,width-32.,30.),0x293238,6.);
-                area(Hit::RepairPanel,rect(16.,681.,width-32.,30.));
-                for (x1,y1,x2,y2) in [(29.,700.,38.,691.),(29.,700.,31.,702.),(31.,702.,40.,693.),(38.,691.,38.,688.),(38.,688.,41.,688.),(41.,688.,43.,690.),(43.,690.,43.,693.),(43.,693.,40.,693.)] {p.line(x1,y1,x2,y2,0xc4a8f0,1.4);}
-                p.label(if crate::locale::chinese(){"会话管理 · 筛选、清理和修复"}else{"Session Manager · filter, clean and repair"},rect(51.,681.,width-114.,30.),12.,TEXT,false);
-                p.line(width-43.,691.,width-38.,696.,MUTED,1.6);
-                p.line(width-38.,696.,width-43.,701.,MUTED,1.6);
+                let ag_row=rect(16.,681.,width-32.,31.);
+                p.fill(ag_row,0x293238,6.);
+                area(Hit::AntigravityEnabled,ag_row);
+                p.fill(rect(24.,687.,22.,19.),0x37475c,4.);
+                p.label("AG",rect(24.,687.,22.,19.),9.,0xb6d0ff,true);
+                p.label(if zh{"Antigravity 会话"}else{"Antigravity sessions"},rect(53.,681.,209.,31.),12.,TEXT,false);
+                let (status,tone)=match (live.antigravity.detected,self.settings.antigravity_enabled,live.antigravity.available) {
+                    (false,_,_)=>(if zh{"未检测到 Antigravity"}else{"Antigravity not detected"},ORANGE),
+                    (true,false,_)=>(if zh{"已检测到 · 已关闭"}else{"Detected · Off"},MUTED),
+                    (true,true,true)=>(if zh{"已连接"}else{"Connected"},GREEN),
+                    (true,true,false)=>(if zh{"已检测到 · 会话索引不可用"}else{"Detected · Index unavailable"},ORANGE),
+                };
+                p.right_label(status,rect(260.,681.,width-343.,31.),10.,tone);
+                p.toggle(width-60.,689.,self.settings.antigravity_enabled);
+                let claude_row=rect(16.,719.,width-32.,31.);
+                p.fill(claude_row,0x293238,6.);
+                area(Hit::ClaudeEnabled,claude_row);
+                p.source_badge(Provider::Claude,rect(24.,725.,22.,19.),35.,SourceBadgeStyle::Standard);
+                p.label(if zh{"Claude Desktop 本地会话"}else{"Claude Desktop local sessions"},rect(53.,719.,209.,31.),12.,TEXT,false);
+                let (status,tone)=match (live.claude.detected,self.settings.claude_enabled,live.claude.available) {
+                    (false,_,_)=>(if zh{"未检测到会话"}else{"No sessions detected"},ORANGE),
+                    (true,false,_)=>(if zh{"已关闭"}else{"Off"},MUTED),
+                    (true,true,true)=>(if zh{"已连接"}else{"Connected"},GREEN),
+                    (true,true,false)=>(if zh{"会话索引不可用"}else{"Index unavailable"},ORANGE),
+                };
+                p.right_label(status,rect(260.,719.,width-343.,31.),10.,tone);
+                p.toggle(width-60.,727.,self.settings.claude_enabled);
+                p.fill(rect(16.,762.,244.,30.),0x293238,6.);
+                area(Hit::RepairPanel,rect(16.,762.,244.,30.));
+                for (x1,y1,x2,y2) in [(29.,700.,38.,691.),(29.,700.,31.,702.),(31.,702.,40.,693.),(38.,691.,38.,688.),(38.,688.,41.,688.),(41.,688.,43.,690.),(43.,690.,43.,693.),(43.,693.,40.,693.)] {p.line(x1,y1+81.,x2,y2+81.,0xc4a8f0,1.4);}
+                p.label(if zh{"会话管理"}else{"Session Manager"},rect(51.,762.,180.,30.),12.,TEXT,false);
+                p.line(242.,772.,247.,777.,MUTED,1.6);
+                p.line(247.,777.,242.,782.,MUTED,1.6);
+                let mobile = rect(268.,762.,width-284.,30.);
+                p.fill(mobile,0x293238,6.);
+                area(Hit::PushSettings,mobile);
+                p.notice_bell_scaled(280.,768.,0x98c9d8,0.78);
+                p.label(if zh{"消息提醒"}else{"Message notifications"},rect(304.,762.,width-354.,30.),12.,TEXT,false);
+                p.line(width-43.,772.,width-38.,777.,MUTED,1.6);
+                p.line(width-38.,777.,width-43.,782.,MUTED,1.6);
             }
         }
         if kind==Some(Popup::Fixed){self.draw_chat_menu(&mut hits);}
@@ -2278,7 +2902,8 @@ impl App {
         let mut bounds = RECT::default();
         let _ = GetClientRect(hwnd, &mut bounds);
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-        let kind = if hwnd == self.bar {
+        let host_context = self.bar_host(hwnd);
+        let kind = if host_context.is_some() {
             None
         } else if self.icon_panel.as_ref().is_some_and(|p| p.window == hwnd) {
             Some(Popup::Icons)
@@ -2290,16 +2915,20 @@ impl App {
             self.painter.target.BeginDraw();
             self.painter.target.PushAxisAlignedClip(&rect(paint.rcPaint.left as f32/scale, paint.rcPaint.top as f32/scale,
                 (paint.rcPaint.right-paint.rcPaint.left) as f32/scale, (paint.rcPaint.bottom-paint.rcPaint.top) as f32/scale), D2D1_ANTIALIAS_MODE_ALIASED);
+            let previous = self.bar_context.replace(host_context);
             let hits = self.render(
                 kind,
                 (bounds.right - bounds.left) as f32 / scale,
                 (bounds.bottom - bounds.top) as f32 / scale,
             );
+            self.bar_context.set(previous);
             self.painter.target.PopAxisAlignedClip();
             let _ = self.painter.target.EndDraw(None, None);
             self.sync_tips(hwnd, &hits, scale);
             if hwnd == self.bar {
                 self.hits = hits;
+            } else if let Some(host) = host_context {
+                if let Some((_, areas)) = self.docked_bars.get_mut(&host) { *areas = hits; }
             } else if let Some(panel) = self.icon_panel.as_mut().filter(|p| p.window == hwnd) {
                 panel.hits = hits;
             } else {
@@ -2311,7 +2940,7 @@ impl App {
     unsafe fn sync_tips(&mut self, owner: HWND, hits: &[Area], scale: f32) {
         let entries: Vec<_> = hits
             .iter()
-            .filter(|a| !matches!(a.hit,Hit::Breakdown(_) | Hit::ResetNotice(_) | Hit::Recent(_) | Hit::Fixed(_) | Hit::ManagerRow(_) | Hit::CleanMenu(_) | Hit::CleanMode(_,_)))
+            .filter(|a| !matches!(a.hit,Hit::Breakdown(_) | Hit::ResetNotice(_) | Hit::AntigravityQuota | Hit::Recent(_) | Hit::Fixed(_) | Hit::ManagerRow(_) | Hit::CleanMenu(_) | Hit::CleanMode(_,_)))
             .map(|a| {
                 (
                     RECT {
@@ -2429,9 +3058,47 @@ impl App {
         self.tips.push(tips);
     }
     unsafe fn measure_bar(&self) -> i32 {
-        let live = self.snapshot();
-        let (_, title, busy, tok, speed) = self.bar_text(&live);
+        self.measure_bar_with(&self.snapshot())
+    }
+    unsafe fn measure_bar_with(&self, live: &crate::Shared) -> i32 {
+        let (_, title, busy, tok, speed) = self.bar_text(live);
         let p = &self.painter;
+        let mut width = 6. + 34. + (p.width(&title, 12.) + 4.).clamp(64., 190.)
+            + if self.displayed_new_results(&live)>0 {14.}else{0.}
+            + 6. + 22. + if self.bar_activity(&live).is_some(){24.}else{0.} + 29.;
+        if self.displays_both_providers(&live) {
+            for provider in self.bar_providers(&live) {
+                let (count,stale,_)=self.provider_busy(&live,provider);
+                width+=self.busy_chip_width(&Self::busy_count_text(count,stale))+5.;
+            }
+        } else { width+=p.width(&busy,12.)+10.; }
+        if live.updater.available() { width+=29.; }
+        let provider = self.active_provider(live);
+        if !quota_reset::upcoming(&live, provider, self.claude_quota(&live), now()).is_empty() {
+            width += quota_reset::BADGE_WIDTH;
+        }
+        if let Some(view) = self.public_reset_view(live, provider) {
+            let (_,text)=view.badge(now(),crate::locale::chinese());
+            width+=if text.is_empty(){33.}else{p.width(&text,11.)+39.};
+        }
+        if self.active_provider(&live)==Provider::Antigravity {
+            if let Some(metrics) = self.ag_metrics(&live) {
+                if metrics.output.is_some() { width += p.width(&tok,11.)+10.; }
+                if !speed.is_empty() { width += p.width(&speed,11.)+10.; }
+            }
+            if let Some(model) = self.ag_bar_model(&live) {
+                width += p.width(&crate::antigravity::short_model_label(model),11.)+10.;
+            }
+            return (width+ag_quota_hover::SUMMARY_WIDTH).ceil() as i32;
+        }
+        if self.active_provider(&live) == Provider::Claude {
+            width += p.width(&tok,11.) + 10. + p.width(&speed,11.) + 10.;
+            if let Some(row) = self.claude_row(&live) {
+                let model = row.execution.short();
+                if !model.is_empty() { width += p.width(&model,11.) + 10.; }
+            }
+            return (width+ag_quota_hover::SUMMARY_WIDTH).ceil() as i32;
+        }
         let elapsed = self
             .current(&live)
             .and_then(|s| {
@@ -2440,22 +3107,7 @@ impl App {
                     .map(|start| data::duration(s.turn.completed_at.unwrap_or(now()) - start))
             })
             .unwrap_or("—".into());
-        let mut width = 6.
-            + 34.
-            + (p.width(&title, 12.) + 4.).clamp(64., 190.)
-            + if live.recent.new_result_count() > 0 { 14. } else { 0. }
-            + 6.
-            + p.width(&busy, 12.)
-            + 10.
-            + p.width(&elapsed, 11.).max(35.)
-            + 4.
-            + 22.
-            + p.width(&tok, 11.)
-            + 10.
-            + p.width(&speed, 11.)
-            + 10.
-            + if self.bar_activity(&live).is_some(){24.}else{0.}
-            + 29.;
+        width+=p.width(&elapsed,11.).max(35.)+4.+p.width(&tok,11.)+10.+p.width(&speed,11.)+10.;
         if live.quota.is_empty() {
             width += p.width("Limit", 11.) + 5. + 42. + p.width("—", 11.) + 9.;
         } else {
@@ -2476,15 +3128,10 @@ impl App {
                 }
             }
         }
-        if self.settings.reset_notice.enabled {
-            let (_,text)=live.reset_notice.badge(now(),crate::locale::chinese());
-            width+=if text.is_empty(){33.}else{p.width(&text,11.)+39.};
-        }
         if let Some(s) = self.current(&live) {
             let model = s.execution.short();
             if !model.is_empty() { width += p.width(&model, 11.) + 10.; }
         }
-        if live.updater.available() {width+=29.;}
         width.ceil() as i32
     }
     unsafe fn round_window(hwnd: HWND, width: i32, height: i32, radius: i32) {
@@ -2655,7 +3302,7 @@ impl App {
                     let selected=SendMessageW(combo,CB_GETCURSEL,WPARAM(0),LPARAM(0));
                     let _=SendMessageW(combo,CB_RESETCONTENT,WPARAM(0),LPARAM(0));
                     if combo==self.combo && self.popup_kind==Some(Popup::Preferences) {
-                        for source in [crate::reset_notice::Source::Divin,crate::reset_notice::Source::CodexResets] {
+                        for source in crate::reset_notice::Source::ALL {
                             let _=SendMessageW(combo,CB_ADDSTRING,WPARAM(0),LPARAM(wide(source.label()).as_ptr() as isize));
                         }
                     } else {for group in &self.groups {let _=SendMessageW(combo,CB_ADDSTRING,WPARAM(0),LPARAM(wide_ui(group).as_ptr() as isize));}}
@@ -2674,26 +3321,50 @@ impl App {
             self.hidden = false;
         }
         let live = self.snapshot();
+        self.tick_push(&live);
+        let old_dock=self.docked_host;
+        self.update_docked_host(&live);
+        if self.docked_host!=old_dock { self.sync_shortcut_scope(true); }
+        self.finish_codex_navigation();
+        self.finish_antigravity_navigation();
+        self.finish_antigravity_icon_update();
+        self.finish_claude_command();
         if self.popup_kind==Some(Popup::Repair){let active=active_repair_ids(&live);if active!=self.repair_activity{self.repair_activity=active;let _=InvalidateRect(self.popup,None,false);}}
         self.update_hover_card();
         self.update_reset_hover();
+        self.update_ag_quota_hover(&live.antigravity_quota);
         self.refresh_reply_preview(&live);
         if self.popup_kind == Some(Popup::Recent) && Instant::now() >= self.tag_catalog_due { self.refresh_tag_catalog(); }
         let identity = self.identity(&live);
         if identity != self.last_identity {
             self.last_identity = identity;
-            if self.popup_kind.is_some() && !matches!(self.popup_kind, Some(Popup::Preferences | Popup::GuardLogs | Popup::Repair)) {
+            if self.popup_kind.is_some() && !self.navigation_pending()
+                && !matches!(self.popup_kind, Some(Popup::Preferences | Popup::GuardLogs | Popup::Repair | Popup::Icons)) {
                 self.close_popup();
             }
         }
-        let rows_refreshed = (self.popup_kind == Some(Popup::Recent)
+        let provider_refreshed = self.popup_kind == Some(Popup::Recent)
+            && (self.antigravity_revision != live.antigravity.revision || self.claude_revision != live.claude.revision);
+        let rows_refreshed = provider_refreshed || (self.popup_kind == Some(Popup::Recent)
             || (self.popup_kind == Some(Popup::Fixed) && !live.recent.all_rows.is_empty()))
             && self.recent_rows_at != live.recent.loaded_at;
+        let previous_ids: Vec<String> = if rows_refreshed && self.popup_kind == Some(Popup::Recent) {
+            self.chat_filters.iter().filter_map(|&i| self.rows.get(i).map(|r|r.id.clone())).collect()
+        } else { Vec::new() };
+        let previous_top = previous_ids.get(self.scroll).cloned();
+        let previous_selected = previous_ids.get(self.chat_cursor).cloned();
         if self.popup_kind == Some(Popup::Recent) && rows_refreshed {
-            let roots:Vec<Row>=self.rows.iter().filter(|r|r.parent_id.is_none()).cloned().collect();
+            let roots:Vec<Row>=self.rows.iter().filter(|r|r.parent_id.is_none()
+                && Provider::of(&r.id)==Provider::Codex).cloned().collect();
             self.rows = data::stable_rows(&roots, &live.recent.rows);
             self.rows.extend(live.recent.subagents.iter().cloned());
+            self.rows.extend(live.antigravity.rows.iter().cloned());
+            self.rows.extend(live.claude.rows.iter().cloned());
             self.recent_rows_at=live.recent.loaded_at;
+            self.antigravity_revision=live.antigravity.revision;
+            self.claude_revision = live.claude.revision;
+            self.validate_source_filter(&live);
+            self.update_antigravity_query();
             if self.hover_card.visible {let _=InvalidateRect(self.hover_card.window,None,false);}
         }
         if self.popup_kind == Some(Popup::Fixed) && !live.recent.all_rows.is_empty() && rows_refreshed {
@@ -2701,19 +3372,19 @@ impl App {
             self.recent_rows_at=live.recent.loaded_at;
             if self.hover_card.visible {let _=InvalidateRect(self.hover_card.window,None,false);}
         }
-        let search_changed = matches!(self.popup_kind, Some(Popup::Recent | Popup::Fixed))
-            && self.chat_search.sync(&self.rows, &self.catalog);
-        if search_changed || rows_refreshed {
+        if rows_refreshed {
+            self.chat_search.sync(&self.rows, &self.catalog);
+            let _ = InvalidateRect(self.popup, None, false);
             // A renamed title may change a filter match; keep the visible anchor
             // and selection rather than resetting the user's scroll position.
             let top = self.chat_filters.get(self.scroll).copied();
             let selected = self.chat_filters.get(self.chat_cursor).copied();
             self.update_body_only();
             let next = self.filtered_chats();
-            if self.popup_kind==Some(Popup::Recent) && !self.expanded_agents.is_empty() {
-                self.chat_filters=next;
-                self.scroll=self.scroll.min(self.chat_filters.len().saturating_sub(self.list_page_rows()));
-                self.chat_cursor=self.chat_cursor.min(self.chat_filters.len().saturating_sub(1));
+            if self.popup_kind==Some(Popup::Recent) {
+                self.chat_filters=data::stable_filtered_tree(&previous_ids,&next,&self.rows,&self.expanded_agents);
+                self.scroll=previous_top.and_then(|id|self.chat_filters.iter().position(|&i|self.rows.get(i).is_some_and(|r|r.id==id))).unwrap_or(self.scroll).min(self.chat_filters.len().saturating_sub(self.list_page_rows()));
+                self.chat_cursor=previous_selected.and_then(|id|self.chat_filters.iter().position(|&i|self.rows.get(i).is_some_and(|r|r.id==id))).unwrap_or(self.chat_cursor).min(self.chat_filters.len().saturating_sub(1));
             } else {
             self.chat_filters = next;
             self.scroll = if rows_refreshed && self.scroll == 0 { 0 } else { top
@@ -2732,7 +3403,7 @@ impl App {
                 if result.generation == self.body_generation {
                     self.body_state = result;
                     if self.body_pending && self.body_state.query_ready && (self.body_hits!=self.body_state.hits || self.body_previews!=self.body_state.previews) {
-                        self.body_hits=self.body_state.hits.clone();self.body_previews=self.body_state.previews.clone();self.update_body_only();self.chat_filters=self.filtered_chats();self.chat_cursor=0;self.scroll=0;let _=InvalidateRect(self.popup,None,false);
+                        self.body_hits=self.body_state.hits.clone();self.body_previews=self.body_state.previews.clone();self.update_body_only();self.refresh_background_matches();let _=InvalidateRect(self.popup,None,false);
                     }
                     if self.body_state.complete {
                         self.index_pending = false;
@@ -2742,9 +3413,7 @@ impl App {
                             self.body_hits = self.body_state.hits.clone();
                             self.body_previews = self.body_state.previews.clone();
                             self.update_body_only();
-                            self.chat_filters = self.filtered_chats();
-                            self.chat_cursor = 0;
-                            self.scroll = 0;
+                            self.refresh_background_matches();
                         }
                     }
                 }
@@ -2766,116 +3435,59 @@ impl App {
             self.index_pending = true;
             self.body_state = service.status();
         }
-        let host = host::bounds(live.host);
+        let dock=self.docked_host;
+        let host = host::bounds(dock);
         if !self.testing {
-            let presentation=host_presentation(self.hidden,host.is_some(),host::shown(live.host));
+            self.refresh_docked_bars(&live);
+            let presentation=host_presentation(self.hidden,host.is_some(),host::shown(dock));
             if presentation==HostPresentation::HiddenByUser {
-                let _ = ShowWindow(self.bar, SW_HIDE);
+                if IsWindowVisible(self.bar).as_bool() { let _ = ShowWindow(self.bar, SW_HIDE); }
                 if self.popup_kind.is_some() { self.close_popup(); }
                 self.host_hidden=false;
             } else if presentation==HostPresentation::Standalone {
                 // No owner window: keep an ordinary independent bar and its
                 // panels usable. A minimized but existing host is handled below.
-                let entering=!self.standalone;let had_host=self.last_host.is_some();
+                let entering=!self.standalone;
+                let last_dock=self.last_docked_bar_bounds.take();
                 self.standalone=true;self.host_hidden=false;self.last_host=None;
+                let current=host::bounds(self.bar.0 as isize).unwrap_or([0,0,1,1]);
+                let prior=last_dock.filter(|_| entering).unwrap_or(current);
+                let screen=RECT{left:prior[0],top:prior[1],right:prior[2],bottom:prior[3]};
+                let monitor=MonitorFromRect(&screen,MONITOR_DEFAULTTONEAREST);
                 self.dpi=GetDpiForWindow(self.bar).max(96) as f32/96.;
-                let width=self.measure_bar();let w=(width as f32*self.dpi).round() as i32;let ht=(self.height as f32*self.dpi).round() as i32;
-                let current=host::bounds(self.bar.0 as isize).unwrap_or([0,0,w,ht]);
+                let width=self.measure_at(dock, &live);let w=(width as f32*self.dpi).round() as i32;let ht=(self.height as f32*self.dpi).round() as i32;
                 let mut info=MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
-                let _=GetMonitorInfoW(MonitorFromWindow(self.bar,MONITOR_DEFAULTTONEAREST),&mut info);
+                let _=GetMonitorInfoW(monitor,&mut info);
                 let bounds=info.rcWork;
-                let (mut x,mut y)=if entering&&!had_host{((bounds.left+bounds.right-w)/2,bounds.top+(12.*self.dpi) as i32)}else{(current[0],current[1])};
+                let (mut x,mut y)=if entering&&last_dock.is_none(){((bounds.left+bounds.right-w)/2,bounds.top+(12.*self.dpi) as i32)}else{(prior[0],prior[1])};
                 x=x.clamp(bounds.left,(bounds.right-w).max(bounds.left));y=y.clamp(bounds.top,(bounds.bottom-ht).max(bounds.top));
                 if self.drag.is_none()&&(entering||current!=[x,y,x+w,y+ht]||self.width!=width){let _=SetWindowPos(self.bar,HWND_TOP,x,y,w,ht,SWP_NOACTIVATE|SWP_NOZORDER);Self::round_window(self.bar,w,ht,(14.*self.dpi) as i32);}
-                self.width=width;let _=ShowWindow(self.bar,SW_SHOWNOACTIVATE);
-                if self.popup_kind.is_some(){self.place_popup();self.place_icon_panel();}
-            } else if presentation==HostPresentation::HostHidden {
-                let _=ShowWindow(self.bar,SW_HIDE);if self.popup_kind.is_some(){self.close_popup();}self.host_hidden=true;
+                self.width=width;
+                if !IsWindowVisible(self.bar).as_bool() { let _ = ShowWindow(self.bar,SW_SHOWNA); }
             } else if let Some(h) = host {
+                if IsWindowVisible(self.bar).as_bool() {
+                    if self.popup_kind.is_some() && self.anchor() == self.bar { self.close_popup(); }
+                    if self.popup_anchor == self.bar { self.popup_anchor = HWND::default(); }
+                    let _ = ShowWindow(self.bar, SW_HIDE);
+                }
                 self.standalone=false;
-                // Keep the bar immediately above Codex in the ordinary z-order.
-                // Do not assign an owner: closing Codex must not destroy the bar.
-                place_above_host(self.bar,HWND(live.host as *mut _));
-                self.dpi = GetDpiForWindow(HWND(live.host as *mut _)).max(96) as f32 / 96.;
-                let width = self.measure_bar();
-                let (w, ht) = (
-                    (width as f32 * self.dpi).round() as i32,
-                    (self.height as f32 * self.dpi).round() as i32,
-                );
-                let slot = live
-                    .slot
-                    .filter(|_| live.slot_host == live.host)
-                    .unwrap_or_else(|| {
-                        host::titlebar_slot(((h[2] - h[0]) as f32 / self.dpi) as i32, &[])
-                    });
-                let (mut x, mut y);
-                if let Some(offset) = self.settings.host_offset {
-                    x = h[0] + (offset[0] as f32 * self.dpi) as i32;
-                    y = h[1] + (offset[1] as f32 * self.dpi) as i32;
-                } else if ((slot[2] - slot[0]) as f32 * self.dpi) as i32 >= w {
-                    x = h[0] + ((slot[0] + slot[2]) as f32 * self.dpi) as i32 / 2 - w / 2;
-                    y = h[1]
-                        + (slot[1] as f32 * self.dpi) as i32
-                        + ((slot[3] - slot[1]) as f32 * self.dpi) as i32 / 2
-                        - ht / 2;
-                } else {
-                    x = (h[0] + h[2] - w) / 2;
-                    y = h[1] + (64. * self.dpi) as i32;
-                }
-                let in_header =
-                    x < h[2] && x + w > h[0] && y < h[1] + (44. * self.dpi) as i32 && y + ht > h[1];
-                let safe = x >= h[0] + (slot[0] as f32 * self.dpi) as i32
-                    && x + w <= h[0] + (slot[2] as f32 * self.dpi) as i32
-                    && y >= h[1] + (slot[1] as f32 * self.dpi) as i32
-                    && y + ht <= h[1] + (slot[3] as f32 * self.dpi) as i32;
-                if self.drag.is_none() && in_header && !safe {
-                    self.settings.host_offset = None;
-                    x = (h[0] + h[2] - w) / 2;
-                    y = h[1] + (64. * self.dpi) as i32;
-                }
-                let monitor =
-                    MonitorFromWindow(HWND(live.host as *mut _), MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    x = x
-                        .max(info.rcWork.left)
-                        .min((info.rcWork.right - w).max(info.rcWork.left));
-                    y = y
-                        .max(info.rcWork.top)
-                        .min((info.rcWork.bottom - ht).max(info.rcWork.top));
-                }
-                let current = host::bounds(self.bar.0 as isize);
-                if self.drag.is_none()
-                    && (current != Some([x, y, x + w, y + ht]) || self.width != width)
-                {
-                    let _ = SetWindowPos(self.bar, HWND_TOP, x, y, w, ht, SWP_NOACTIVATE | SWP_NOZORDER);
-                    Self::round_window(self.bar, w, ht, (14. * self.dpi) as i32);
-                }
-                self.width = width;
                 self.last_host = Some(h);
-                let _ = ShowWindow(self.bar, SW_SHOWNOACTIVATE);
-                self.host_hidden = false;
-                if self.popup_kind.is_some() {
-                    self.place_popup();
-                    self.place_icon_panel();
+                self.host_hidden = presentation==HostPresentation::HostHidden;
+                let primary = self.primary_bar();
+                if primary != self.bar && IsWindowVisible(primary).as_bool() {
+                    self.last_docked_bar_bounds=host::bounds(primary.0 as isize);
                 }
             }
+            if self.popup_kind.is_some() {
+                self.place_popup();
+                self.place_icon_panel();
+            }
         }
-        let signature = format!(
-            "{:?}|{}|{}|{}|{:?}|{}",
-            self.bar_text(&live),
-            live.quota_at,
-            live.recent.loaded_at,
-            live.action_note,
-            live.snapshot.as_ref().map(|s| s.turn.status.as_str()),
-            self.last_identity
-        );
-        if signature != self.last_signature || self.last_draw.elapsed().as_millis() >= 500 {
-            self.last_signature = signature;
-            let _ = InvalidateRect(self.bar, None, false);
+        if self.last_draw.elapsed().as_millis() >= 500 {
+            if IsWindowVisible(self.bar).as_bool() { let _ = InvalidateRect(self.bar, None, false); }
+            for (window, _) in self.docked_bars.values() {
+                if IsWindowVisible(*window).as_bool() { let _ = InvalidateRect(*window, None, false); }
+            }
             if self.sidebar_animation.is_none() && matches!(
                 self.popup_kind,
                 Some(Popup::Recent) | Some(Popup::Details) | Some(Popup::Fixed) | Some(Popup::Preferences) | Some(Popup::GuardLogs)
@@ -2917,19 +3529,44 @@ impl App {
     }
     unsafe fn check_reset_reminders(&mut self) {
         if self.testing || !self.settings.reset_notice.enabled || Instant::now()<self.notice_alert_due {return;}
-        let Some(control)=self.notice_control.clone() else {return;};
-        let Some(alert)=control.next_reminder() else {return;};
-        if alert.source!=self.settings.reset_notice.source {control.acknowledge(alert.key,false);return;}
-        let (title,body)=alert.text(crate::locale::chinese());
+        self.notice_alert_due = Instant::now() + std::time::Duration::from_secs(1);
+        let zh = crate::locale::chinese();
+        if let Some(control) = self.notice_control.clone() {
+            if let Some(alert) = control.next_reminder() {
+                if alert.source == self.settings.reset_notice.source {
+                    let (title, body) = alert.text(zh);
+                    let delivered = self.send_reset_reminder(&title, &body);
+                    control.acknowledge(alert.key, delivered);
+                    return;
+                }
+                control.acknowledge(alert.key, false);
+            }
+        }
+        let live = self.snapshot();
+        let at = now();
+        let claude = live.claude.desktops.iter().find_map(|desktop|
+            (!desktop.usage.is_empty()).then_some(desktop.usage.as_slice())).unwrap_or_default();
+        let pending = Provider::ALL.into_iter().flat_map(|provider| quota_reset::upcoming(&live, provider, claude, at))
+            .filter(|reset| self.quota_reset_tracker.due(reset)).min_by(|a,b| a.when.total_cmp(&b.when));
+        if let Some(reset) = pending {
+            let (title, body) = reset.notification(at, zh);
+            if self.send_reset_reminder(&title, &body) {
+                self.quota_reset_tracker.mark_delivered(&reset, at);
+                self.quota_reset_tracker.save(&self.paths);
+            }
+        }
+    }
+
+    unsafe fn send_reset_reminder(&mut self, title: &str, body: &str) -> bool {
         let mut data=NOTIFYICONDATAW{cbSize:size_of::<NOTIFYICONDATAW>() as u32,hWnd:self.bar,uID:1,
             uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO|NIIF_NOSOUND,..Default::default()};
-        for (target,text) in [(&mut data.szInfoTitle[..],title.as_str()),(&mut data.szInfo[..],body.as_str())] {
+        for (target,text) in [(&mut data.szInfoTitle[..],title),(&mut data.szInfo[..],body)] {
             let limit=target.len()-1;
             for (index,unit) in text.encode_utf16().take(limit).enumerate(){target[index]=unit;}
         }
         let delivered=Shell_NotifyIconW(NIM_MODIFY,&data).as_bool();
-        control.acknowledge(alert.key,delivered);
         self.notice_alert_due=Instant::now()+std::time::Duration::from_secs(20);
+        delivered
     }
     unsafe fn open_icon_panel(&mut self) -> Result<()> {
         let row_height = if self.popup_kind == Some(Popup::Recent) { self.recent_row_height() as f32 } else { 40. };
@@ -3214,7 +3851,7 @@ impl App {
             WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
                 let target = HWND(lparam.0 as *mut _);
                 if !self.icon_owns(target) {
-                    if self.owns_popup_window(target) || target == self.bar {
+                    if self.owns_popup_window(target) || self.bar_host(target).is_some() {
                         self.close_icon_panel();
                     } else {
                         self.close_popup();
@@ -3227,6 +3864,8 @@ impl App {
         Some(LRESULT(0))
     }
     unsafe fn close_popup(&mut self) {
+        self.pressed_recent = None;
+        self.close_push_form();
         if !self.manager_delete_edit.is_invalid(){let _=DestroyWindow(self.manager_delete_edit);self.manager_delete_edit=HWND::default();}self.manager_delete_ids.clear();self.manager_batch_menu=false;
         self.local_shortcut_capture=None;
         self.clean_menu=None;
@@ -3253,7 +3892,17 @@ impl App {
             let _ = ReleaseCapture();
         }
         let _ = ShowWindow(self.popup, SW_HIDE);
+        if matches!(self.popup_kind, Some(Popup::Recent | Popup::Fixed)) {
+            self.rows = Vec::new();
+            self.chat_search = ChatSearch::default();
+            self.chat_filters = Vec::new();
+            self.popup_hits = Vec::new();
+            self.body_hits = HashSet::new();
+            self.body_only = HashSet::new();
+            self.body_previews = HashMap::new();
+        }
         self.popup_kind = None;
+        self.update_antigravity_query();
         self.painter.release_layouts();
         self.hover = None;
         self.list_pointer=None;
@@ -3301,6 +3950,9 @@ impl App {
         true
     }
     unsafe fn popup(&mut self, kind: Popup) -> Result<()> {
+        self.popup_with_source(kind, None)
+    }
+    unsafe fn popup_with_source(&mut self, kind: Popup, source: Option<Provider>) -> Result<()> {
         self.finish_numeric(true);
         self.chat_menu=None;
         self.cancel_sidebar_animation();
@@ -3320,6 +3972,7 @@ impl App {
             self.close_popup();
             return Ok(());
         }
+        self.close_push_form();
         for hwnd in [self.edit, self.combo] {
             if !hwnd.is_invalid() {
                 let _ = DestroyWindow(hwnd);
@@ -3330,6 +3983,7 @@ impl App {
         // A newly created child needs one layout even if the panel bounds match.
         self.popup_layout = None;
         self.popup_kind = Some(kind);
+        self.update_antigravity_query();
         if kind != Popup::Recent && self.body_pending {
             if let Some(service) = &self.body_service {
                 service.cancel();
@@ -3348,8 +4002,14 @@ impl App {
         self.popup_size = match kind {
             Popup::Repair => [1190,700],
             Popup::Recent => {
+                self.source_filter = source.unwrap_or_else(|| self.active_provider(&live)).filter();
                 self.rows = live.recent.rows.clone();
                 self.rows.extend(live.recent.subagents.iter().cloned());
+                self.rows.extend(live.antigravity.rows.iter().cloned());
+                self.rows.extend(live.claude.rows.iter().cloned());
+                self.antigravity_revision = live.antigravity.revision;
+                self.claude_revision = live.claude.revision;
+                self.validate_source_filter(&live);
                 [self.recent_width(), self.recent_panel_height()]
             }
             Popup::Icons => [384, 450],
@@ -3383,10 +4043,10 @@ impl App {
             self.combo=CreateWindowExW(WINDOW_EX_STYLE(0),w!("COMBOBOX"),w!(""),
                 WS_CHILD|WS_VISIBLE|WS_TABSTOP|WINDOW_STYLE(CBS_DROPDOWNLIST as u32|WS_VSCROLL.0),
                 190,465,288,120,self.popup,HMENU(108isize as *mut _),GetModuleHandleW(None)?,None)?;
-            for source in [crate::reset_notice::Source::Divin,crate::reset_notice::Source::CodexResets] {
+            for source in crate::reset_notice::Source::ALL {
                 SendMessageW(self.combo,CB_ADDSTRING,WPARAM(0),LPARAM(wide(source.label()).as_ptr() as isize));
             }
-            let selected=usize::from(self.settings.reset_notice.source==crate::reset_notice::Source::CodexResets);
+            let selected=self.settings.reset_notice.source.index();
             SendMessageW(self.combo,CB_SETCURSEL,WPARAM(selected),LPARAM(0));
         }
         if kind == Popup::Icons {
@@ -3481,7 +4141,7 @@ impl App {
                 GetModuleHandleW(None)?,
                 None,
             )?;
-            install_search_cue(self.edit, 1)?;
+            install_search_cue(self.edit, if kind == Popup::Recent { 4 } else { 1 })?;
         }
         let previous_font = self.edit_font;
         self.tips.clear();
@@ -3543,15 +4203,17 @@ impl App {
         }) {
             return;
         }
-        let Some(bar) = host::bounds(self.bar.0 as isize) else {
+        let anchor = self.anchor();
+        let Some(bar) = host::bounds(anchor.0 as isize) else {
             return;
         };
-        let scale = self.dpi;
+        let scale = GetDpiForWindow(anchor).max(96) as f32 / 96.;
+        self.dpi = scale;
         let (w, h) = (
             (self.popup_size[0] as f32 * scale).round() as i32,
             (self.popup_size[1] as f32 * scale).round() as i32,
         );
-        let monitor = MonitorFromWindow(self.bar, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -3616,6 +4278,7 @@ impl App {
             }
         }
         self.place_tag_search();
+        self.place_push_fields();
     }
     fn settings(&self) {
         let _ = self.write_settings(&self.settings);
@@ -3631,6 +4294,41 @@ impl App {
                 "bytes_read":self.body_state.bytes_read,"skipped_oversized_messages":self.body_state.skipped,"error":self.body_state.error,
                 "cache_exists":self.paths.runtime.join("body-search.sqlite").exists(),"on_demand":false}));
         let live = self.snapshot();
+        if !self.testing {
+            let bars = self.standalone.then_some((0, self.bar)).into_iter().chain(
+                self.docked_bars.iter().map(|(&host, (window, _))| (host, *window))
+            ).map(|(host, window)| json!({"host":host,"bar":window.0 as isize,
+                "provider":Self::provider_at(&live,host).label(),
+                "visible":unsafe { IsWindowVisible(window).as_bool() }})).collect::<Vec<_>>();
+            let claude = live.claude.desktops.iter().map(|window| json!({"host":window.hwnd,
+                "identified":window.conversation.is_some(),"usage_windows":window.usage.len(),
+                "tokens":window.totals.is_some(),"speed":window.speed.is_some(),"header_slot":window.slot,
+                "quota":window.usage.iter().map(|usage|json!({"period":usage.period,"remaining":usage.remaining,"reset_at":usage.reset_at,
+                    "stale":usage.stale})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+            self.paths.write("provider-bars.json",&json!({"pid":std::process::id(),"bars":bars,
+                "claude":{"detected":live.claude.detected,"sessions":live.claude.rows.len(),"windows":claude,
+                    "observer_error":live.claude.observer_error},
+                "recent_source":(self.popup_kind==Some(Popup::Recent)).then(||format!("{:?}",self.source_filter))}));
+        }
+        if !self.testing && live.antigravity.detected {
+            self.paths.write("antigravity-status.json",&json!({"detected":true,"enabled":self.settings.antigravity_enabled,
+                "index_available":live.antigravity.available,"conversations":live.antigravity.rows.len(),
+                "desktop_window":live.antigravity_desktop.hwnd,"desktop_conversation":live.antigravity_desktop.conversation,
+                "foreground_conversation":live.antigravity_foreground_chat,"new_results":live.antigravity.counts().2,
+                "docked_window":self.docked_host,"docked_source":self.active_provider(&live).label(),
+                "selected_model":live.antigravity_desktop.selected_model.as_ref().map(|model| model.name.as_str()),
+                "model_effect_hint":live.antigravity_desktop.selected_model.as_ref().and_then(|model| model.effect_hint.as_deref()),
+                "route_source":live.antigravity_desktop.route_source,"observer_error":live.antigravity_desktop.observer_error,
+                "model_label":self.ag_bar_model(&live).map(crate::antigravity::short_model_label),
+                "list_models":live.antigravity.rows.iter().filter(|row| !row.execution.model.is_empty()).count(),
+                "metrics":live.antigravity_desktop.conversation.as_ref().and_then(|id|live.antigravity_metrics.get(id))
+                    .map(|m|json!({"output":m.output,"live_rate":m.live_rate,"speed_label":m.speed_label()})),
+                "quota":{"groups":live.antigravity_quota.groups.len(),"checked_at":live.antigravity_quota.checked_at,
+                    "stale":live.antigravity_quota.stale,"error":live.antigravity_quota.error,
+                    "source":live.antigravity_quota.checked_at.map(|_|live.antigravity_quota.source.label(false)),
+                    "gemini_5h":live.antigravity_quota.gemini(crate::antigravity::quota::Window::FiveHours).and_then(|b|b.remaining),
+                    "gemini_7d":live.antigravity_quota.gemini(crate::antigravity::quota::Window::Weekly).and_then(|b|b.remaining)}}));
+        }
         let (_, title, status, _, _) = unsafe { self.bar_text(&live) };
         self.paths.write(if self.testing{"rust-test-status.json"}else{"live-status.json"},&json!({"pid":std::process::id(),"runtime":"rust","ui_language":{"culture":crate::locale::status().0,"source":if crate::locale::status().1{"codex-uia"}else{"windows-default"}},"refresh":{"file_events":live.refresh_events.watching.load(Ordering::Relaxed),"settings":live.refresh_options},"updated_at":now(),"thread":self.identity(&live),"overview":self.identity(&live).is_empty() && data::visible_chat_title(&live.view_label).is_none(),"display_title":title,"display_status":status,"tokens":self.bar_usage(&live).0,"auto_thread":live.auto_thread,"topmost":false,"user_hidden":self.hidden,"host_hidden":self.host_hidden,"standalone":self.standalone,"host_window":live.host,"host_rect":self.last_host,"host_offset":self.settings.host_offset,"titlebar_slot":live.slot,"quota":live.quota,"quota_error":live.quota_error,"view_error":live.view_error,"snapshot_error":live.snapshot_error,"recent_cache":{"rows":live.recent.rows.len(),"busy_count":live.recent.busy_count,"stale":live.recent.stale,"error":live.recent.error},"active_view":{"thread":live.view,"label":live.view_label,"available":live.view.is_some() || data::visible_chat_title(&live.view_label).is_some(),"identity_pending":live.auto_thread && live.view.is_none() && data::visible_chat_title(&live.view_label).is_some(),"source":"uia-current-page"},"action_note":live.action_note,"capacity_retry":{"settings":live.capacity_options,"status":live.capacity_retry},"codex_git_guard":live.guard,"font":{"chinese":self.painter.chinese,"latin":"Segoe UI","emoji":"Segoe UI Emoji","renderer":"DirectWrite / software Direct2D","antialias":"ClearType","per_monitor_dpi":true}}));
     }
@@ -3695,16 +4393,13 @@ impl App {
                 }
             }
             Hit::RecentSort=>{self.recent_sort=(self.recent_sort+1)%3;self.chat_filters=self.filtered_chats();self.scroll=0;}
+            Hit::SourceTag(provider) => self.apply_source_tag(provider),
             Hit::Info(_) => {}
-            Hit::ChatCopy(slot) => {
-                if slot==1 {
-                    if !self.testing {self.start_chat_copy();}
-                    self.chat_menu=None;let _=InvalidateRect(self.popup,None,false);return None;
+            Hit::ChatCopy(action) => {
+                if let Some(menu) = self.chat_menu.take() {
+                    self.execute_chat_copy(self.popup, &menu, action);
+                    let _ = InvalidateRect(self.popup, None, false);
                 }
-                if let Some(text)=self.chat_menu.as_ref().and_then(|menu|menu.text(slot)) {
-                    if !self.testing {match copy_clipboard(self.popup,&text){Ok(())=>self.set_copy_note("Copied".into()),Err(error)=>self.set_copy_note(format!("Copy failed: {error}"))}}
-                }
-                self.chat_menu=None;let _=InvalidateRect(self.popup,None,false);
             }
             Hit::ChatMenuClose => {self.chat_menu=None;let _=InvalidateRect(self.popup,None,false);}
             Hit::ChatMenuBackground => {}
@@ -3744,10 +4439,19 @@ impl App {
                 }
             }
             Hit::Preferences => { let _ = self.popup(Popup::Preferences); }
+            Hit::PushSettings => { if let Err(error) = self.open_push_settings() { self.preferences_note = error.to_string(); } }
+            Hit::PushBack => self.back_from_push(),
+            Hit::PushToggle(channel) => { self.toggle_push_channel(channel); let _ = InvalidateRect(self.popup, None, false); }
+            Hit::PushTest(channel) => { self.test_push(channel); let _ = InvalidateRect(self.popup, None, false); }
+            Hit::PushEvent(event) => { self.toggle_push_event(event); let _ = InvalidateRect(self.popup, None, false); }
+            Hit::PushTitle => { self.toggle_push_title(); let _ = InvalidateRect(self.popup, None, false); }
+            Hit::PushSave => { self.apply_push_settings(); let _ = InvalidateRect(self.popup, None, false); }
             Hit::ResetNotice(_) => {
                 if !self.testing {
-                    let source=self.settings.reset_notice.source;
-                    let _=ShellExecuteW(self.bar,w!("open"),PCWSTR(wide(source.url()).as_ptr()),PCWSTR::null(),PCWSTR::null(),SW_SHOWNORMAL);
+                    let live=self.snapshot();
+                    if let Some(view)=self.public_reset_view(&live,self.active_provider(&live)) {
+                        let _=ShellExecuteW(self.bar,w!("open"),PCWSTR(wide(view.source_url()).as_ptr()),PCWSTR::null(),PCWSTR::null(),SW_SHOWNORMAL);
+                    }
                 }
             }
             Hit::ResetNoticeEnabled => {
@@ -3757,6 +4461,45 @@ impl App {
             Hit::CapacityRetryEnabled=>{
                 let mut config=self.settings.capacity_retry.clone();config.enabled=!config.enabled;
                 if let Err(error)=self.set_capacity_retry(config){self.preferences_note=format!("Could not save: {error}");}
+            }
+            Hit::ClaudeEnabled => {
+                let mut next = self.settings.clone();
+                next.claude_enabled = !next.claude_enabled;
+                match self.write_settings(&next) {
+                    Ok(()) => {
+                        self.settings.claude_enabled = next.claude_enabled;
+                        if let Some(draft) = self.preferences_draft.as_mut() { draft.claude_enabled = next.claude_enabled; }
+                        let mut shared = self.state.lock().unwrap();
+                        shared.claude_enabled = next.claude_enabled;
+                        if !next.claude_enabled {
+                            shared.claude = Arc::new(crate::claude::View {
+                                detected: shared.claude.detected, revision: shared.claude.revision+1, ..Default::default()
+                            });
+                        }
+                    }
+                    Err(error) => self.preferences_note = error.to_string(),
+                }
+                let _ = InvalidateRect(self.popup, None, false);
+            }
+            Hit::AntigravityEnabled => {
+                let mut next=self.settings.clone();
+                next.antigravity_enabled=!next.antigravity_enabled;
+                match self.write_settings(&next) {
+                    Ok(())=>{
+                        self.settings.antigravity_enabled=next.antigravity_enabled;
+                        if let Some(draft)=self.preferences_draft.as_mut(){draft.antigravity_enabled=next.antigravity_enabled;}
+                        let mut shared=self.state.lock().unwrap();
+                        shared.antigravity_enabled=next.antigravity_enabled;
+                        shared.antigravity_query.clear();
+                        shared.antigravity_opened.clear();
+                        shared.antigravity_foreground_chat = None;
+                        shared.antigravity=Arc::new(crate::antigravity::View{detected:shared.antigravity.detected,
+                            revision:shared.antigravity.revision+1,..Default::default()});
+                        self.source_filter=Default::default();
+                    }
+                    Err(error)=>self.preferences_note=format!("Could not save: {error}"),
+                }
+                let _=InvalidateRect(self.popup,None,false);
             }
             Hit::CapacityRetryInterval(delta)=>{
                 let mut config=self.settings.capacity_retry.clone();config.delay_secs=(config.delay_secs as i64+delta as i64).clamp(1,300) as u64;
@@ -3835,11 +4578,12 @@ impl App {
             Hit::Title | Hit::NewResults(_) => {
                 let _ = self.popup(Popup::Recent);
             }
+            Hit::ProviderBusy(provider,_) => self.apply_source_tag(provider),
             Hit::Icon => {
                 self.close_icon_panel();
                 let live = self.snapshot();
-                if let Some(current) = self.current(&live) {
-                    self.icon_target = Some((current.id.clone(), current.label.clone()));
+                if let Some(target) = self.current_icon_target(&live) {
+                    self.icon_target = Some(target);
                     let _ = self.popup(Popup::Icons);
                 }
             }
@@ -3871,15 +4615,31 @@ impl App {
                 self.hidden = true;
                 self.close_popup();
                 let _ = ShowWindow(self.bar, SW_HIDE);
+                for (window, _) in self.docked_bars.values() { let _ = ShowWindow(*window, SW_HIDE); }
                 self.diagnostic();
             }
             Hit::Recent(id) => {
+                if self.navigation_pending() { return None; }
+                if let Some(conversation) = crate::claude::id(&id) {
+                    self.start_claude_command(conversation.to_owned(), None);
+                    return None;
+                }
+                if let Some(conversation) = crate::antigravity::id(&id) {
+                    self.navigate_antigravity(conversation.to_owned(), id);
+                    return None;
+                }
                 let mut live = self.state.lock().unwrap();
                 live.auto_thread = true;
                 live.action_pending = true;
+                live.codex_navigation_result = None;
                 drop(live);
                 self.settings();
-                self.close_popup();
+                if self.testing {
+                    self.close_popup();
+                } else {
+                    self.codex_navigation = Some(id.clone());
+                    self.handoff_to_provider(Provider::Codex, &id);
+                }
                 return Some(Action::Navigate(id));
             }
             Hit::ToggleAgents(id) => {
@@ -3894,7 +4654,7 @@ impl App {
                 let Some((id, label)) = self
                     .icon_target
                     .clone()
-                    .or_else(|| self.current(&live).map(|s| (s.id.clone(), s.label.clone())))
+                    .or_else(|| self.current_icon_target(&live))
                 else {
                     return None;
                 };
@@ -3903,7 +4663,7 @@ impl App {
                     Hit::Auto => self.catalog.suggest(&label),
                     Hit::Emoji(index) => self.catalog.entries[index].emoji.clone(),
                     _ => {
-                        let current_icon = self.catalog.icon(&label);
+                        let current_icon = self.session_icon(&id,&label);
                         self.catalog
                             .entries
                             .iter()
@@ -3913,21 +4673,34 @@ impl App {
                             .unwrap_or_default()
                     }
                 };
-                self.state.lock().unwrap().action_pending = true;
+                let antigravity=crate::antigravity::id(&id).is_some();
+                let action = if let Some(conversation) = crate::claude::id(&id) {
+                    self.start_claude_command(conversation.to_owned(), Some(icon));
+                    None
+                } else if antigravity {
+                    self.update_antigravity_icon(id, icon);
+                    None
+                } else {
+                    self.state.lock().unwrap().action_pending = true;
+                    Some(Action::Icon(id, icon))
+                };
                 if self.icon_panel.is_some() {
                     self.close_icon_panel();
                 } else {
                     self.close_popup();
                 }
-                return Some(Action::Icon(id, icon));
+                return action;
             }
             Hit::Refresh => {
-                {let mut live=self.state.lock().unwrap();live.quota_at=-1.;live.refresh_events.notify();}
+                let mut live = self.state.lock().unwrap();
+                live.quota_at = -1.;
+                live.provider_list_refresh = live.provider_list_refresh.wrapping_add(1);
+                live.refresh_events.notify();
                 return Some(Action::Refresh);
             }
             Hit::Dock => {
-                self.settings.host_offset = None;
-                self.settings();
+                if self.active_provider(&self.snapshot())==Provider::Antigravity { self.ag_host_offset=None; }
+                else { self.settings.host_offset=None; self.settings(); }
                 self.tick();
             }
             Hit::Follow => {
@@ -3980,7 +4753,7 @@ impl App {
                 if !self.tag_filters.remove(&key){self.tag_filters.insert(key);}
                 self.chat_filters=self.filtered_chats();self.scroll=0;self.chat_cursor=0;
             }
-            Hit::TagClear => {self.tag_filters.clear();self.chat_filters=self.filtered_chats();self.scroll=0;self.chat_cursor=0;}
+            Hit::TagClear => {self.tag_filters.clear();self.source_filter=Default::default();self.filter_fixed();}
             Hit::TagOverflow(id)=>{self.open_tag_overflow(id);}
             Hit::TagOverflowClose=>{self.tag_overflow=None;let _=InvalidateRect(self.popup,None,false);}
             Hit::TagOverflowBackground=>{}
@@ -4006,14 +4779,14 @@ impl App {
                 self.stop.store(true, Ordering::Relaxed);
                 PostQuitMessage(0);
             }
-            Hit::Grip | Hit::Breakdown(_) | Hit::ManagerRow(_) => {}
+            Hit::Grip | Hit::AntigravityQuota | Hit::Breakdown(_) | Hit::ManagerRow(_) => {}
         }
         None
     }
     unsafe fn recent_shortcut(&mut self) {
         self.hidden = false;
         if !self.testing {
-            let host = HWND(self.snapshot().host as *mut _);
+            let host = HWND(self.context_host() as *mut _);
             if !host.is_invalid() && IsWindow(host).as_bool() {
                 if IsIconic(host).as_bool() {
                     let _ = ShowWindow(host, SW_RESTORE);
@@ -4055,8 +4828,10 @@ impl App {
         self.body_previews.clear();
         self.body_only.clear();
         self.body_pending = false;
+        self.update_antigravity_query();
         if self.search_body
             && self.popup_kind == Some(Popup::Recent)
+            && matches!(self.source_filter, crate::antigravity::Filter::All | crate::antigravity::Filter::Codex)
             && !self.search.trim().is_empty()
             && !self.testing
         {
@@ -4064,24 +4839,36 @@ impl App {
                 .body_service
                 .get_or_insert_with(|| body::Service::new(self.paths.clone(), self.stop.clone()));
             self.body_generation =
-                service.submit(&self.search, false, self.rows.iter().filter(|r|r.parent_id.is_none()).map(|r| r.id.clone()));
+                service.submit(&self.search, false, self.rows.iter().filter(|r|r.parent_id.is_none() && Provider::of(&r.id) == Provider::Codex).map(|r| r.id.clone()));
             self.body_pending = true;
             self.index_pending = true;
             self.body_state = service.status();
         }
+        if self.antigravity_body().is_some() { self.update_body_only(); }
         self.chat_filters = self.filtered_chats();
         self.chat_cursor = 0;
         self.scroll = 0;
     }
+    fn refresh_background_matches(&mut self) {
+        let ids:Vec<String>=self.chat_filters.iter().filter_map(|&i|self.rows.get(i).map(|r|r.id.clone())).collect();
+        let top=ids.get(self.scroll).cloned();let selected=ids.get(self.chat_cursor).cloned();
+        let next=self.filtered_chats();
+        self.chat_filters=if self.popup_kind==Some(Popup::Recent) {data::stable_filtered_tree(&ids,&next,&self.rows,&self.expanded_agents)} else {next};
+        self.scroll=top.and_then(|id|self.chat_filters.iter().position(|&i|self.rows.get(i).is_some_and(|r|r.id==id))).unwrap_or(self.scroll).min(self.chat_filters.len().saturating_sub(self.list_page_rows()));
+        self.chat_cursor=selected.and_then(|id|self.chat_filters.iter().position(|&i|self.rows.get(i).is_some_and(|r|r.id==id))).unwrap_or(self.chat_cursor).min(self.chat_filters.len().saturating_sub(1));
+    }
     fn filtered_chats(&self) -> Vec<usize> {
         let titles = self.chat_search.filter(&self.rows, &self.search, false);
         let title_ids:HashSet<_>=titles.iter().copied().collect();
+        let mut body_hits = self.body_hits.clone();
+        if let Some(view) = self.antigravity_body() { body_hits.extend(view.matches.keys().cloned()); }
         let mut matched:Vec<_>=ranked_matches(
             &self.rows,
             &titles,
-            &self.body_hits,
+            &body_hits,
             !self.search.trim().is_empty(),
-        ).into_iter().filter(|&i| self.rows[i].parent_id.is_none() && (self.popup_kind != Some(Popup::Recent) || self.custom_tags.matches(&self.rows[i], &self.tag_filters))).collect();
+        ).into_iter().filter(|&i| self.rows[i].parent_id.is_none() && (self.popup_kind != Some(Popup::Recent)
+            || (self.source_filter.includes(&self.rows[i]) && self.custom_tags.matches(&self.rows[i], &self.tag_filters)))).collect();
         if self.popup_kind==Some(Popup::Fixed) && self.search.trim().is_empty() {
             matched.sort_by(|&a,&b| (self.rows[a].state!="Busy").cmp(&(self.rows[b].state!="Busy"))
                 .then_with(||self.rows[b].updated_at.total_cmp(&self.rows[a].updated_at))
@@ -4105,6 +4892,9 @@ impl App {
             .map(|i| self.rows[i].id.clone())
             .collect();
         self.body_only = self.body_hits.difference(&titles).cloned().collect();
+        if let Some(view) = self.antigravity_body() {
+            self.body_only.extend(view.matches.keys().filter(|id| !titles.contains(*id)).cloned());
+        }
     }
     fn move_fixed_cursor(&mut self, delta: isize) {
         self.chat_cursor = self
@@ -4148,6 +4938,11 @@ impl App {
             }
             if self.sidebar_open && x<TAG_SIDEBAR {
                 if !self.tag_query.is_empty() && Self::contains_rect(Self::tag_clear_rect(),x,y){return Some(Hit::ClearTagSearch);}
+                if self.has_source_tags() {
+                    if let Some(provider)=Provider::ALL.into_iter().find(|provider|Self::contains_rect(Self::source_sidebar_rect(*provider),x,y)) {
+                        return Some(Hit::SourceTag(provider));
+                    }
+                }
                 return self.tag_cloud_hit(x,y);
             }
             let top=RECENT_TOP as f32;let rh=self.recent_row_height() as f32;let left=self.recent_left();
@@ -4158,8 +4953,13 @@ impl App {
             if row.parent_id.is_none() && self.rows.iter().any(|r|r.parent_id.as_deref()==Some(row.id.as_str())) && (width-75. ..width-51.).contains(&x) {return Some(Hit::ToggleAgents(row.id.clone()));}
             let indent=if row.parent_id.is_some(){18.}else{0.};
             if (left+12.+indent..left+42.+indent).contains(&x)&&(icon_top..icon_top+30.).contains(&local_y){return Some(Hit::ChatIcon(row.id.clone()));}
+            let model_width = if self.settings.compact_recent {
+                let live = self.snapshot();
+                unsafe { self.recent_model_width(&Self::recent_model(row, &live), 170.) }
+            } else { 0. };
+            if unsafe{self.title_source_tag(model_width)}.is_some_and(|r|Self::contains_rect(r,x,local_y)) {return Some(Hit::SourceTag(Provider::of(&row.id)));}
             if row.parent_id.is_some(){return Some(Hit::Recent(row.id.clone()));}
-            if let Some((tag,r))=unsafe{self.title_project_tag(row)}{if Self::contains_rect(r,x,local_y){return Some(Hit::TagFilter(tag.key));}}
+            if let Some((tag,r))=unsafe{self.title_project_tag(row,model_width)}{if Self::contains_rect(r,x,local_y){return Some(Hit::TagFilter(tag.key));}}
             if !self.settings.compact_recent{
                 let layout=unsafe{self.tag_layout(row)};
                 if Self::contains_rect(layout.add,x,local_y){return Some(Hit::TagEdit(row.id.clone()));}
@@ -4348,6 +5148,7 @@ unsafe extern "system" fn wndproc(
         };
         if hwnd==app.hover_card.window {return app.card_message(hwnd,message,wparam,lparam);}
         if hwnd==app.reset_hover.window {return app.reset_hover_message(hwnd,message,wparam,lparam);}
+        if hwnd==app.ag_quota_hover.window {return app.ag_quota_hover_message(hwnd,message,wparam,lparam);}
         if app
             .icon_panel
             .as_ref()
@@ -4355,13 +5156,16 @@ unsafe extern "system" fn wndproc(
         {
             return app.icon_message(hwnd, message, wparam, lparam);
         }
-        let is_bar = hwnd == app.bar;
+        let is_bar = app.bar_host(hwnd).is_some();
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
         let x = (lparam.0 as i16) as f32 / scale;
         let y = ((lparam.0 >> 16) as i16) as f32 / scale;
         match message {
             WM_HOTKEY if is_bar && wparam.0 == app.shortcut_id as usize => {
-                if app.shortcut_allowed() && app.popup_kind != Some(Popup::Preferences) { app.recent_shortcut(); }
+                if app.shortcut_allowed() && app.popup_kind != Some(Popup::Preferences) {
+                    app.anchor_at_foreground();
+                    app.recent_shortcut();
+                }
                 Some(LRESULT(0))
             }
             FOCUS_MESSAGE if is_bar => { app.sync_shortcut_scope(true); Some(LRESULT(0)) }
@@ -4396,6 +5200,11 @@ unsafe extern "system" fn wndproc(
                 } else {let _=ScreenToClient(hwnd,&mut point);}
                 app.open_chat_menu(point.x as f32/scale,point.y as f32/scale);Some(LRESULT(0))
             }
+            WM_CONTEXTMENU if is_bar => {
+                let screen = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                app.open_bar_copy_menu(hwnd, screen, lparam.0 == -1);
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL if !is_bar && app.chat_menu.is_some()=>Some(LRESULT(0)),
             WM_MOUSELEAVE => {
                 app.hover=None; app.list_pointer=None; let _=InvalidateRect(hwnd,None,false); Some(LRESULT(0))
@@ -4408,11 +5217,11 @@ unsafe extern "system" fn wndproc(
                     app.drag_tag_scroll(y);
                 } else if app.chat_scroll_drag.is_some() {
                     app.drag_chat_scroll(y);
-                } else if let Some((start, original)) = app.drag {
+                } else if let Some((window, start, original)) = app.drag {
                     let mut point = POINT::default();
                     let _ = GetCursorPos(&mut point);
                     let _ = SetWindowPos(
-                        app.bar,
+                        window,
                         HWND_TOP,
                         original[0] + point.x - start.x,
                         original[1] + point.y - start.y,
@@ -4421,7 +5230,7 @@ unsafe extern "system" fn wndproc(
                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 } else {
-                    let areas = if is_bar { &app.hits } else { &app.popup_hits };
+                    let areas = app.click_areas(hwnd);
                     let hover = if !is_bar
                         && matches!(app.popup_kind, Some(Popup::Recent | Popup::Fixed))
                     {
@@ -4441,44 +5250,56 @@ unsafe extern "system" fn wndproc(
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
+                app.pressed_recent = None;
                 if !is_bar && app.begin_tag_scroll(x,y){return Some(LRESULT(0));}
                 if !is_bar && app.begin_chat_scroll(x, y) {
                     return Some(LRESULT(0));
                 }
+                if !is_bar && app.popup_kind == Some(Popup::Recent) {
+                    if let Some(Hit::Recent(id)) = app.fixed_hit_at(x, y) {
+                        let painted = app.popup_hits.iter().find(|area| matches!(area.hit, Hit::Recent(_)) && area.contains(x, y));
+                        if painted.is_some_and(|area| area.hit == Hit::Recent(id.clone())) {
+                            app.pressed_recent = Some(id);
+                        }
+                    }
+                }
                 if is_bar
                     && app
-                        .hits
+                        .click_areas(hwnd)
                         .iter()
                         .any(|a| a.hit == Hit::Grip && a.contains(x, y))
                 {
                     let mut start = POINT::default();
                     let _ = GetCursorPos(&mut start);
                     if let Some(original) = host::bounds(hwnd.0 as isize) {
-                        app.drag = Some((start, original));
+                        app.drag = Some((hwnd, start, original));
                         let _ = SetCapture(hwnd);
                     }
                 }
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                let pressed_recent = app.pressed_recent.take();
                 if app.tag_scroll_drag.take().is_some(){
                     let _=ReleaseCapture();
                 } else if app.chat_scroll_drag.take().is_some() {
                     let _ = ReleaseCapture();
-                } else if app.drag.take().is_some() {
+                } else if let Some((window, _, _)) = app.drag.take() {
                     let _ = ReleaseCapture();
-                    if let (Some(current), Some(host)) =
-                        (host::bounds(app.bar.0 as isize), app.last_host)
-                    {
-                        app.settings.host_offset = Some([
-                            ((current[0] - host[0]) as f32 / app.dpi).round() as i32,
-                            ((current[1] - host[1]) as f32 / app.dpi).round() as i32,
+                    let dock = app.bar_host(window).unwrap_or_default();
+                    if let (Some(current), Some(host)) = (host::bounds(window.0 as isize), host::bounds(dock)) {
+                        let offset = Some([
+                            ((current[0] - host[0]) as f32 / scale).round() as i32,
+                            ((current[1] - host[1]) as f32 / scale).round() as i32,
                         ]);
-                        app.settings();
+                        let live = app.snapshot();
+                        if dock == live.host {app.settings.host_offset=offset;app.settings();}
+                        else if dock == live.antigravity_desktop.hwnd {app.ag_host_offset=offset;}
+                        else if let Some(offset) = offset { app.satellite_offsets.insert(dock, offset); }
                     }
                 } else {
-                    let areas = if is_bar { &app.hits } else { &app.popup_hits };
-                    let hit = if !is_bar
+                    let areas = app.click_areas(hwnd);
+                    let mut hit = if !is_bar
                         && matches!(app.popup_kind, Some(Popup::Fixed | Popup::Recent))
                     {
                         app.fixed_hit_at(x, y)
@@ -4489,12 +5310,19 @@ unsafe extern "system" fn wndproc(
                             .find(|a| a.contains(x, y))
                             .map(|a| a.hit.clone())
                     };
+                    if !is_bar && app.popup_kind == Some(Popup::Recent)
+                        && (pressed_recent.is_some() || matches!(hit, Some(Hit::Recent(_))))
+                        && !matches!((&hit, &pressed_recent), (Some(Hit::Recent(id)), Some(pressed)) if id == pressed)
+                    {
+                        hit = None;
+                    }
                     if !is_bar && app.popup_kind==Some(Popup::Repair) && app.clean_menu.is_some() && !matches!(hit,Some(Hit::CleanMenu(_)|Hit::CleanMode(_,_))) {
                         app.clean_menu=None;
                         let _=InvalidateRect(app.popup,None,false);
                     }
                     if !is_bar && app.popup_kind==Some(Popup::Repair) && app.manager_batch_menu && !matches!(hit,Some(Hit::ManagerCleanMenu|Hit::ManagerCleanMode(_))) {app.manager_batch_menu=false;let _=InvalidateRect(app.popup,None,false);}
                     if let Some(hit) = hit {
+                        if is_bar { app.select_popup_anchor(hwnd); }
                         if let Some(action) = app.hit(hit) {
                             ACTIONS.with(|sender| {
                                 if let Some(sender) = sender.borrow().as_ref() {
@@ -4609,7 +5437,8 @@ unsafe extern "system" fn wndproc(
             WM_ACTIVATE if !is_bar && (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
                 // Native drop-down lists are separate windows owned by their
                 // combo, so activating one is still interaction in this panel.
-                if !app.owns_popup_window(HWND(lparam.0 as *mut _)) {
+                if !app.owns_popup_window(HWND(lparam.0 as *mut _))
+                    && !(app.popup_kind == Some(Popup::Recent) && app.navigation_pending()) {
                     app.close_popup();
                 }
                 Some(LRESULT(0))
@@ -4675,6 +5504,7 @@ unsafe extern "system" fn wndproc(
                         } else if chosen.0 == 3 {
                             app.hidden = false;
                             app.tick();
+                            app.select_popup_anchor(app.primary_bar());
                             let _ = app.popup(Popup::Preferences);
                         } else if chosen.0 == 4 {
                             let _ = app.hit(Hit::Hide);
@@ -4748,8 +5578,14 @@ pub fn run(paths: Paths, settings: Settings, state: State, stop: Stop) -> Result
         paths.write("lifecycle.json", &json!({"pid":std::process::id(),"time":now(),"state":"running"}));
         register()?;
         let mut app = App::new(paths.clone(), settings, state.clone(), stop.clone(), false)?;
+        app.start_push();
         let workers = Workers::start(&paths, &state, &stop, &app.catalog);
         let mut observers = host::start(&paths, &state, &stop);
+        observers.extend(crate::antigravity::start(&state,&stop));
+        observers.extend(crate::antigravity::start_desktop(&state,&stop));
+        observers.extend(crate::antigravity::quota::start(&state,&stop,&paths.runtime));
+        observers.extend(crate::antigravity::metrics::start(&state,&stop));
+        observers.extend(crate::claude::start(&state,&stop));
         observers.push(guard::start(&paths, &state, &stop));
         observers.push(crate::capacity_retry::start(&paths,&state,&stop,workers.actions.clone()));
         let updates = crate::update::Service::start(&paths, &state, &stop, app.bar.0 as isize, QUIT_MESSAGE);
@@ -4839,6 +5675,8 @@ pub fn run(paths: Paths, settings: Settings, state: State, stop: Stop) -> Result
         }
         APP.with(|a| {
             if let Some(app) = a.borrow_mut().take() {
+                let mut app = app;
+                if let Some(service) = app.push_service.take() { service.join(); }
                 app.settings();
                 app.tray(false);
                 if app.shortcut_registered {
@@ -4937,10 +5775,39 @@ unsafe fn capture_docking(app: &App, paths: &Paths) -> Result<()> {
     })?;
     Ok(())
 }
+unsafe fn verify_english_input(hwnd: HWND, path: &std::path::Path) -> Result<()> {
+        // Exercise real Win32 keyboard layouts on this test thread without
+        // taking focus from another application or changing user preferences.
+        struct RestoreLayout(HKL);
+        impl Drop for RestoreLayout { fn drop(&mut self) { unsafe { let _=ActivateKeyboardLayout(self.0,ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)); SEARCH_PREVIOUS_LAYOUT.with(|v|v.set(None)); } } }
+        let saved=RestoreLayout(GetKeyboardLayout(0));
+        let count=GetKeyboardLayoutList(None).clamp(0,256) as usize;
+        let mut layouts=vec![HKL::default();count];let n=GetKeyboardLayoutList(Some(&mut layouts)).max(0) as usize;layouts.truncate(n.min(layouts.len()));
+        let chinese=layouts.iter().copied().find(|h|(h.0 as usize & 0x3ff)==0x04);
+        let mut verified=false;
+        if let (Some(chinese),Some(english))=(chinese,english_keyboard(&layouts)) {
+            ActivateKeyboardLayout(chinese,ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0))?;
+            let _=SendMessageW(hwnd,WM_SETFOCUS,WPARAM(0),LPARAM(0));
+            assert_eq!(GetKeyboardLayout(0),english,"Search focus should switch to English");
+            let _=SendMessageW(hwnd,WM_KILLFOCUS,WPARAM(0),LPARAM(0));
+            assert_eq!(GetKeyboardLayout(0),chinese,"Leaving search should restore the previous layout");
+            let _=SendMessageW(hwnd,WM_SETFOCUS,WPARAM(0),LPARAM(0));
+            ActivateKeyboardLayout(chinese,ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0))?;
+            let _=SendMessageW(hwnd,WM_KILLFOCUS,WPARAM(0),LPARAM(0));
+            assert_eq!(GetKeyboardLayout(0),chinese,"Leaving search must respect a manually chosen layout");
+            verified=true;
+        }
+        drop(saved);
+        std::fs::write(path,serde_json::to_vec(&json!({"tested":verified,"layout_count":layouts.len()}))?)?;
+    Ok(())
+}
 unsafe fn verify_native_search_cue(hwnd: HWND, kind: usize, path: &std::path::Path) -> Result<()> {
     let mut registered = 0;
     assert!(GetWindowSubclass(hwnd, Some(search_cue_proc), SEARCH_CUE_SUBCLASS, Some(&mut registered)).as_bool());
     assert_eq!(registered, kind);
+    if kind == 2 || kind == 4 {
+        verify_english_input(hwnd,&path.with_file_name(if kind==2{"rust-tag-search-ime-verification.json"}else{"rust-search-ime-verification.json"}))?;
+    }
     let mut bounds = RECT::default();
     GetClientRect(hwnd, &mut bounds)?;
     let (width, height) = (bounds.right.max(1), bounds.bottom.max(1));
@@ -5011,13 +5878,32 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("test host"),WS_POPUP,0,0,10,10,None,None,None,None)?;
         let bar=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("test bar"),WS_POPUP,0,0,10,10,None,None,None,None)?;
         let cover=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("test covering window"),WS_POPUP,0,0,10,10,None,None,None,None)?;
-        let _=SetWindowPos(host,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-        place_above_host(bar,host);
-        assert_eq!(GetWindow(host,GW_HWNDPREV).ok(),Some(bar));
-        let _=SetWindowPos(cover,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-        place_above_host(bar,host);
-        assert_eq!(GetWindow(bar,GW_HWNDPREV).ok(),Some(cover));
-        let _=DestroyWindow(cover);let _=DestroyWindow(bar);let _=DestroyWindow(host);
+        let owned=CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,w!("STATIC"),w!("test docked bar"),
+            WS_POPUP,0,0,10,10,host,None,None,None)?;
+        for window in [host, bar, cover, owned] {
+            SetWindowPos(window, HWND_TOP, -30_000, -30_000, 10, 10, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+        }
+        let above = |first: HWND, second: HWND| {
+            let mut previous = GetWindow(second, GW_HWNDPREV).ok();
+            while let Some(window) = previous {
+                if window == first { return true; }
+                previous = GetWindow(window, GW_HWNDPREV).ok();
+            }
+            false
+        };
+        let promote = |window| SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        promote(bar)?;
+        promote(host)?;
+        assert!(!above(bar, host), "An unowned bar is covered when its host is raised");
+        assert!(above(owned, host), "Windows keeps the owned bar above the raised host before the next tick");
+        promote(cover)?;
+        assert!(above(cover, owned), "An unrelated foreground window can cover the host and bar");
+        promote(host)?;
+        assert!(above(owned, host) && above(host, cover));
+        let _ = DestroyWindow(host);
+        assert!(!IsWindow(owned).as_bool() && IsWindow(bar).as_bool(), "Closing the host only destroys its owned bar");
+        let _ = DestroyWindow(cover);
+        let _ = DestroyWindow(bar);
         let mut icon_info = ICONINFO::default();
         GetIconInfo(app.tray_icon, &mut icon_info)?;
         assert!(!icon_info.hbmColor.is_invalid());
@@ -5088,7 +5974,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
             assert_eq!(text.0, "📷");
             assert_eq!(text.1, "xxx 新会话");
             assert_eq!(text.3, "—");
-            assert_eq!(text.4, "— t/s");
+            assert_eq!(text.4, "--/-- t/s");
             live.view = Some("not-yet-loaded".into());
             assert_eq!(app.bar_text(&live).1, "xxx 新会话");
             live.view = None;
@@ -5234,6 +6120,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
                 end: now() - 10.,
                 output_tokens: 423,
             }),
+            previous_tps: Some(38.2),
             ..Default::default()
         };
         {
@@ -5241,6 +6128,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
             live.view = Some(snap.id.clone());
             live.snapshot = Some(snap);
         }
+        assert_eq!(app.bar_text(&app.snapshot()).4, "42.3/38.2 t/s");
         let w = app.measure_bar() as u32;
         let bar_hits = capture(
             &app,
@@ -5320,9 +6208,8 @@ pub fn self_test(paths: &Paths) -> Result<()> {
                     translation:"示例：额度将在公布的截止时间前重置。".into(),url:"https://x.com/thsottiaux/status/123456789".into(),..Default::default()}],..Default::default()}),
             history:vec![crate::reset_notice::Notice{id:"previous-fixture".into(),announced_at:now()-86400.,summary:"Previous reset example".into(),completed:true,..Default::default()}],..Default::default()};
         state.lock().unwrap().reset_notice=Arc::new(fixture_notice.clone());
-        {let mut shared=state.lock().unwrap();let notice=Arc::make_mut(&mut shared.reset_notice);notice.events=(0..8).map(|i|crate::reset_notice::DynamicEvent{id:i.to_string(),kind:if i==0{"banked"}else{"regular"}.into(),at:now()-i as f64*3600.,author:"Tibo".into(),text:format!("Announcement {i}"),translation:format!("示例动态 {i}"),observed:false}).collect();}
-        capture_render(&app,560,470,&paths.runtime.join("rust-reset-card-verification.png"),||{assert!(app.draw_reset_hover(0.)>0.);Vec::new()})?;
-        capture_render(&app,560,470,&paths.runtime.join("rust-reset-card-scrolled-verification.png"),||{assert!(app.draw_reset_hover(108.)>0.);Vec::new()})?;
+        {let mut shared=state.lock().unwrap();let notice=Arc::make_mut(&mut shared.reset_notice);notice.events=(0..8).map(|i|crate::reset_notice::DynamicEvent{id:i.to_string(),kind:if i==0{"banked"}else{"regular"}.into(),at:now()-i as f64*3600.,author:"Tibo".into(),text:if i==4 {format!("Announcement {i}\n{}", "This longer announcement should scroll.\n".repeat(12))}else{format!("Announcement {i}")},translation:format!("示例动态 {i}"),observed:false}).collect();}
+        app.verify_reset_hover_interaction(&paths.runtime)?;
         state.lock().unwrap().reset_notice=Arc::new(fixture_notice.clone());
         let notice_width=app.measure_bar() as u32;
         let notice_hits=capture(&app,None,notice_width,34,&paths.runtime.join("rust-reset-notice-verification.png"))?;
@@ -5378,6 +6265,16 @@ pub fn self_test(paths: &Paths) -> Result<()> {
             app.fixed_hit_at(TAG_SIDEBAR + 80., 81.),
             Some(Hit::Recent(rows[3].id.clone()))
         );
+        let original_rows = app.rows.clone();
+        for (slot, (status, title)) in [("Waiting", "等待输入"), ("Stopped", "已暂停"), ("Done", "刚完成")].into_iter().enumerate() {
+            let row = &mut app.rows[app.chat_filters[slot]];
+            row.state = status.into();
+            row.label = title.into();
+            row.is_unread = Some(slot == 2);
+        }
+        capture(&app, Some(Popup::Recent), 1276, (RECENT_FRAME + 4 * RECENT_ROW) as u32,
+            &paths.runtime.join("rust-recent-attention-verification.png"))?;
+        app.rows = original_rows;
         let identity_before_icon = app.identity(&app.snapshot());
         let follow_before_icon = app.snapshot().auto_thread;
         app.last_identity = identity_before_icon.clone();
@@ -5787,17 +6684,20 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         app.guard_events=saved_log_entries;
         state.lock().unwrap().capacity_retry=saved_retry_view;
         crate::locale::follow(saved_capacity_culture);app.set_capacity_retry(saved_capacity)?;
-        assert_eq!(SendMessageW(app.combo,CB_GETCOUNT,WPARAM(0),LPARAM(0)).0,2);
+        assert_eq!(SendMessageW(app.combo,CB_GETCOUNT,WPARAM(0),LPARAM(0)).0,3);
         let saved_notice_config=app.settings.reset_notice.clone();
         SendMessageW(app.combo,CB_SETCURSEL,WPARAM(0),LPARAM(0));app.change_notice_source();
         assert_eq!(app.settings.reset_notice.source,crate::reset_notice::Source::Divin);
         SendMessageW(app.combo,CB_SETCURSEL,WPARAM(1),LPARAM(0));app.change_notice_source();
         assert_eq!(app.settings.reset_notice.source,crate::reset_notice::Source::CodexResets);
         assert_eq!(app.snapshot().reset_notice.source,crate::reset_notice::Source::CodexResets);
+        SendMessageW(app.combo,CB_SETCURSEL,WPARAM(2),LPARAM(0));app.change_notice_source();
+        assert_eq!(app.settings.reset_notice.source,crate::reset_notice::Source::NextReset);
+        assert_eq!(app.snapshot().reset_notice.source,crate::reset_notice::Source::NextReset);
         let saved_culture=crate::locale::status().0;
         crate::locale::follow(0x804);app.tick();
-        assert_eq!(SendMessageW(app.combo,CB_GETCOUNT,WPARAM(0),LPARAM(0)).0,2,"Language refresh must not fill source combo with Emoji categories");
-        assert_eq!(SendMessageW(app.combo,CB_GETCURSEL,WPARAM(0),LPARAM(0)).0,1);
+        assert_eq!(SendMessageW(app.combo,CB_GETCOUNT,WPARAM(0),LPARAM(0)).0,3,"Language refresh must preserve reset sources");
+        assert_eq!(SendMessageW(app.combo,CB_GETCURSEL,WPARAM(0),LPARAM(0)).0,2);
         capture(&app,Some(Popup::Preferences),560,PREFERENCES_HEIGHT as u32,&paths.runtime.join("rust-reset-source-settings-zh-verification.png"))?;
         crate::locale::follow(saved_culture);app.tick();
         app.hit(Hit::ResetNoticeEnabled);assert!(!app.settings.reset_notice.enabled);
@@ -5807,7 +6707,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         app.hit(Hit::RefreshBack);
         assert_ne!(GetWindowLongPtrW(app.combo,GWL_STYLE)&WS_VISIBLE.0 as isize,0);
         app.set_reset_notice(saved_notice_config)?;
-        SendMessageW(app.combo,CB_SETCURSEL,WPARAM(usize::from(app.settings.reset_notice.source==crate::reset_notice::Source::CodexResets)),LPARAM(0));
+        SendMessageW(app.combo,CB_SETCURSEL,WPARAM(app.settings.reset_notice.source.index()),LPARAM(0));
         let update_button=preferences_hits.iter().find(|a|a.hit==Hit::CheckUpdate).expect("Manual update check must be visible in settings");
         assert!(update_button.contains(95.,57.));
         let previous_update=state.lock().unwrap().updater.clone();
@@ -5977,7 +6877,11 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         assert!(app.hidden);
         app.hidden = false;
         app.diagnostic();
-        paths.write("rust-ui-test.json",&json!({"ui":"pass","runtime":"rust","emoji_count":app.catalog.entries.len(),"default_collection":90,"recent_rows":40,"recent_search_pinyin":true,"recent_scroll_drag":true,"recent_scroll_survives_100_refreshes":true,"recent_keyboard_navigation":true,"startup_home_quota":true,"open_list_order_fixed":true,"random_icon_bound":true,"drag_grip_separate":true,"fixed_chat_picker_survives_100_refreshes":true,"fixed_chat_search":true,"fixed_chat_keyboard_scroll":true,"fixed_chat_color_icons":true,"emoji_dropdown_survives_100_refreshes":true,"fixed_chat_selection":true,"font_chinese":app.painter.chinese,"renderer":"DirectWrite + software Direct2D"}));
+        verify_antigravity_extension(&mut app,paths)?;
+        verify_provider_bars(&mut app,paths)?;
+        push_ui::verify_push_panel(&mut app, paths)?;
+        ag_quota_hover::verify_layout(&app,paths)?;
+        paths.write("rust-ui-test.json",&json!({"ui":"pass","runtime":"rust","emoji_count":app.catalog.entries.len(),"default_collection":90,"recent_rows":40,"recent_search_pinyin":true,"recent_scroll_drag":true,"recent_scroll_survives_100_refreshes":true,"recent_keyboard_navigation":true,"startup_home_quota":true,"open_list_order_fixed":true,"random_icon_bound":true,"drag_grip_separate":true,"fixed_chat_picker_survives_100_refreshes":true,"fixed_chat_search":true,"fixed_chat_keyboard_scroll":true,"fixed_chat_color_icons":true,"emoji_dropdown_survives_100_refreshes":true,"fixed_chat_selection":true,"antigravity_source_filter":true,"antigravity_extension_toggle":true,"antigravity_absent_keeps_codex":true,"font_chinese":app.painter.chinese,"renderer":"DirectWrite + software Direct2D"}));
         println!(
             "{}",
             json!({"ui":"pass","emoji":app.catalog.entries.len(),"font":app.painter.chinese,"screenshots":paths.runtime.to_string_lossy()})
@@ -5992,6 +6896,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
 }
 
 include!("recent.rs");
+include!("multi_bar.rs");
 
 include!("context_menu.rs");
 
@@ -5999,7 +6904,12 @@ include!("guard_preferences.rs");
 
 #[cfg(test)]
 mod standalone_lifecycle_tests {
- use super::{host_presentation,HostPresentation,banked_color,BANKED_NORMAL,ORANGE,MUTED};
+ use super::{host_presentation,HostPresentation,banked_color,BANKED_NORMAL,ORANGE,MUTED,english_keyboard,HKL};
+ #[test] fn selects_an_installed_english_layout() {
+  let chinese=HKL(0x0804usize as *mut _);let english=HKL(0x0409usize as *mut _);
+  assert_eq!(english_keyboard(&[chinese,english]),Some(english));
+  assert_eq!(english_keyboard(&[chinese]),None);
+ }
  #[test] fn banked_color_changes_only_in_last_day(){
   let now=1_000_000.;
   assert_eq!(banked_color(Some(now+86_401.),now),BANKED_NORMAL);

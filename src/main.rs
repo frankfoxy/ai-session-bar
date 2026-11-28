@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod antigravity;
+mod claude;
+mod provider;
+mod push;
 mod body;
 mod clean;
 mod repair;
@@ -162,6 +166,12 @@ pub struct Settings {
     pub reset_notice: reset_notice::Settings,
     #[serde(default)]
     pub capacity_retry: capacity_retry::Settings,
+    #[serde(default)]
+    pub push: push::Settings,
+    #[serde(default = "yes")]
+    pub antigravity_enabled: bool,
+    #[serde(default = "yes")]
+    pub claude_enabled: bool,
     #[serde(default="default_reduce_threshold")]
     pub reduce_threshold_mib: u64,
 }
@@ -182,6 +192,9 @@ impl Default for Settings {
             refresh:refresh::Settings::default(),
             reset_notice:reset_notice::Settings::default(),
             capacity_retry:capacity_retry::Settings::default(),
+            push:push::Settings::default(),
+            antigravity_enabled:true,
+            claude_enabled:true,
             reduce_threshold_mib:default_reduce_threshold(),
         }
     }
@@ -239,6 +252,8 @@ pub struct Shared {
     pub capacity_epoch: u64,
     pub capacity_retry: capacity_retry::View,
     pub host: isize,
+    #[serde(skip)]
+    pub codex_windows: Vec<host::DockedWindow>,
     pub view: Option<String>,
     pub view_label: String,
     pub view_error: String,
@@ -249,12 +264,38 @@ pub struct Shared {
     pub snapshot: Option<data::Snapshot>,
     pub recent: Arc<data::Recent>,
     #[serde(skip)]
-    pub opened_results: std::collections::HashMap<String, f64>,
+    pub antigravity: Arc<antigravity::View>,
+    #[serde(skip)]
+    pub antigravity_desktop: antigravity::Desktop,
+    #[serde(skip)]
+    pub antigravity_windows: Vec<antigravity::Desktop>,
+    #[serde(skip)]
+    pub antigravity_query: String,
+    #[serde(skip)]
+    pub provider_list_refresh: u64,
+    #[serde(skip)]
+    pub antigravity_opened: Vec<String>,
+    #[serde(skip)]
+    pub antigravity_foreground_chat: Option<String>,
+    #[serde(skip)]
+    pub antigravity_enabled: bool,
+    #[serde(skip)]
+    pub antigravity_quota: Arc<antigravity::quota::View>,
+    #[serde(skip)]
+    pub antigravity_metrics: Arc<std::collections::HashMap<String, antigravity::metrics::Presentation>>,
+    #[serde(skip)]
+    pub claude_enabled: bool,
+    #[serde(skip)]
+    pub claude: Arc<claude::View>,
+    #[serde(skip)]
+    pub opened_results: std::collections::HashMap<String, data::OpenedResult>,
     pub quota: Vec<data::Quota>,
     pub quota_at: f64,
     pub quota_error: String,
     pub action_note: String,
     pub action_pending: bool,
+    #[serde(skip)]
+    pub codex_navigation_result: Option<(String, Result<(), String>)>,
     pub auto_thread: bool,
     pub fixed_thread: String,
 }
@@ -284,7 +325,9 @@ fn run() -> Result<()> {
         return update::inspect(&paths);
     }
     if args.iter().any(|s|s=="--inspect-reset-notice") {
-        let source=if args.iter().any(|s|s=="--divin"){reset_notice::Source::Divin}else{reset_notice::Source::CodexResets};
+        let source=if args.iter().any(|s|s=="--divin"){reset_notice::Source::Divin}
+            else if args.iter().any(|s|s=="--codex-resets"){reset_notice::Source::CodexResets}
+            else{reset_notice::Source::default()};
         return reset_notice::inspect(&paths,source);
     }
     if args.iter().any(|s| s == "--inspect") {
@@ -329,6 +372,8 @@ fn run() -> Result<()> {
         fixed_thread: settings.thread.clone(),
         refresh_options: settings.refresh.clone(),
         capacity_options:settings.capacity_retry.clone(),
+        antigravity_enabled:settings.antigravity_enabled,
+        claude_enabled:settings.claude_enabled,
         recent: data::load_recent(&paths).into(),
         ..Shared::default()
     }));
@@ -369,6 +414,7 @@ mod settings_tests {
         assert!(!settings.auto_thread);
         assert_eq!(settings.recent_rows, 10);
         assert_eq!(settings.recent_title_width,200);
+        assert!(settings.antigravity_enabled);
         assert_eq!(settings.recent_shortcut.label(), "Ctrl+Alt+J");
     }
     #[test]

@@ -1,5 +1,6 @@
 //! Public announcement tracking. Aggregator deadlines are not account reset timers.
 mod reminder;
+mod nextreset;
 use crate::{now, read_json, Paths, State, Stop};
 use anyhow::{ensure, Context, Result};
 pub use reminder::Reminder;
@@ -33,27 +34,42 @@ pub enum Bell {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Divin,
+    CodexResets,
     #[default]
     #[serde(other)]
-    CodexResets,
+    NextReset,
 }
 impl Source {
+    pub const ALL: [Self; 3] = [Self::Divin, Self::CodexResets, Self::NextReset];
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|source| *source == self).unwrap()
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Divin => "AI Sentinel",
+            Self::CodexResets => "Codex Resets",
+            Self::NextReset => "NextReset",
+        }
+    }
     pub fn label(&self) -> &'static str {
         match self {
             Self::Divin => "AI 哨兵 (divin.cc)",
             Self::CodexResets => "Codex Resets (codex-resets.com)",
+            Self::NextReset => "NextReset (Codex / Antigravity)",
         }
     }
     pub fn url(&self) -> &'static str {
         match self {
             Self::Divin => "https://divin.cc/",
             Self::CodexResets => "https://codex-resets.com/",
+            Self::NextReset => "https://nextreset.net/",
         }
     }
     pub fn api(&self) -> &'static str {
         match self {
             Self::Divin => "https://divin.cc/api/events",
             Self::CodexResets => "https://codex-resets.com/api/v1/status",
+            Self::NextReset => nextreset::CODEX_STATUS,
         }
     }
 }
@@ -68,7 +84,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            source: Source::CodexResets,
+            source: Source::default(),
             check_minutes: 5,
         }
     }
@@ -100,6 +116,7 @@ pub struct Post {
 #[serde(default)]
 pub struct Notice {
     pub id: String,
+    pub kind: String,
     pub at: f64,
     pub announced_at: f64,
     pub bound: Bound,
@@ -174,8 +191,30 @@ pub struct View {
     pub current: Option<Notice>,
     pub history: Vec<Notice>,
     pub events: Vec<DynamicEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<Box<View>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub antigravity_feed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_stale: bool,
 }
 impl View {
+    pub fn source_url(&self) -> &'static str {
+        if self.antigravity_feed {
+            nextreset::ANTIGRAVITY_SITE
+        } else {
+            self.source.url()
+        }
+    }
+    pub fn outdated(&self, at: f64) -> bool {
+        let limit = if self.source == Source::NextReset && !self.antigravity_feed {
+            45. * 60.
+        } else {
+            STALE_AFTER
+        };
+        self.upstream_stale || (self.checked_at > 0.
+            && (at - self.checked_at > limit || self.checked_at > at + 300.))
+    }
     pub fn badge(&self, at: f64, zh: bool) -> (Bell, String) {
         if let Some(notice) = self.active(at).filter(|notice| notice.at > at) {
             return (
@@ -187,7 +226,7 @@ impl View {
                 notice.short(at, zh),
             );
         }
-        if self.checked_at > 0. && (0.0..=STALE_AFTER).contains(&(at - self.checked_at)) {
+        if self.checked_at > 0. && !self.outdated(at) {
             if let Some(notice) = self
                 .history
                 .iter()
@@ -200,12 +239,12 @@ impl View {
                 .max_by(|a, b| a.at.total_cmp(&b.at))
             {
                 let observed = notice.posts.first().is_some_and(|post| post.observed);
-                let label = match (observed, zh) {
+                let label = if notice.kind == "reset_card" {if zh {"已发放"}else{"Card issued"}} else {match (observed, zh) {
                     (true, true) => "已观测",
                     (false, true) => "已复位",
                     (true, false) => "Observed",
                     (false, false) => "Reset",
-                };
+                }};
                 return (Bell::Reset, format!("{label} {}", date(notice.at, "%H:%M")));
             }
         }
@@ -245,8 +284,7 @@ impl View {
     pub fn active(&self, at: f64) -> Option<&Notice> {
         if !at.is_finite()
             || !self.checked_at.is_finite()
-            || self.checked_at > at + 300.
-            || !(0.0..=STALE_AFTER).contains(&(at - self.checked_at).max(0.))
+            || self.outdated(at)
             || self.checked_at <= 0.
         {
             return None;
@@ -254,16 +292,10 @@ impl View {
         self.current.as_ref().filter(|notice| notice.valid_at(at))
     }
     pub fn tooltip(&self, at: f64, zh: bool) -> String {
-        let mut lines = vec![if zh {
-            "Codex 重置预告"
-        } else {
-            "Codex reset announcement"
-        }
-        .to_string()];
+        let product = if self.antigravity_feed { "Antigravity" } else { "Codex" };
+        let mut lines = vec![format!("{product} {}", if zh { "重置预告" } else { "reset announcement" })];
         let current = self.current.as_ref();
-        let stale = self.checked_at > 0.
-            && self.active(at).is_none()
-            && (at - self.checked_at > STALE_AFTER || self.checked_at > at + 300.);
+        let stale = self.outdated(at);
         if let Some(notice) = current {
             let qualifier = match (notice.bound, zh) {
                 (Bound::Before, true) => "之前",
@@ -283,7 +315,11 @@ impl View {
                 );
             } else if notice.at <= at {
                 lines.push(
-                    if zh {
+                    if notice.kind=="reset_card" && zh {
+                        "预计发放时间已过，尚未确认到账"
+                    } else if notice.kind=="reset_card" {
+                        "Forecast time passed; card delivery not confirmed"
+                    } else if zh {
                         "预告时间已过，尚未确认重置"
                     } else {
                         "Forecast time passed; reset not confirmed"
@@ -293,9 +329,9 @@ impl View {
             }
             let time = date(notice.at, "%m-%d %H:%M %:z");
             lines.push(if zh {
-                format!("预计重置: {time}{qualifier}")
+                format!("{}: {time}{qualifier}",if notice.kind=="reset_card"{"预计重置卡发放"}else{"预计重置"})
             } else {
-                format!("Expected reset: {qualifier} {time}").replace(":  ", ": ")
+                format!("{}: {qualifier} {time}",if notice.kind=="reset_card"{"Expected reset card"}else{"Expected reset"}).replace(":  ", ": ")
             });
             if !stale && self.active(at).is_some() && notice.at > at {
                 lines.push(format!(
@@ -337,7 +373,11 @@ impl View {
                 lines.push(format!(
                     "{}: {}",
                     if notice.completed {
-                        if zh {
+                        if notice.kind=="reset_card" && zh {
+                            "来源报告重置卡已发放"
+                        } else if notice.kind=="reset_card" {
+                            "Source-reported card issuance"
+                        } else if zh {
                             "来源报告重置"
                         } else {
                             "Source-reported reset"
@@ -565,7 +605,7 @@ pub(crate) fn parse_divin(bytes: &[u8], at: f64) -> Result<View> {
     let mut candidates = Vec::new();
     let mut history = Vec::new();
     for event in events.iter().take(512) {
-        if event["tool"] != "codex" || event["type"] != "usage_reset" {
+        if event["tool"] != "codex" || !matches!(event["type"].as_str(),Some("usage_reset"|"reset_card")) {
             continue;
         }
         let posts = divin_posts(event);
@@ -580,6 +620,7 @@ pub(crate) fn parse_divin(bytes: &[u8], at: f64) -> Result<View> {
         };
         let notice = Notice {
             id: string(event, "id"),
+            kind: string(event, "type"),
             at: if event["stage"] == "completed" || !event["completedAt"].is_null() {
                 timestamp(&event["completedAt"]).unwrap_or(0.)
             } else {
@@ -655,6 +696,13 @@ fn enrich_codex(view: &mut View, bytes: &[u8]) -> Result<()> {
             let observed = event["source"] == "observed";
             let event_url=string(event,"tweet_url");
             if observed || trusted(&event_url) {let at=timestamp(&event["announced_at"]).unwrap_or(0.);let text=string(event,"text");if at>0.&&!text.is_empty(){dynamic.push(DynamicEvent{id:string(event,"tweet_id"),kind:string(event,"reset_type"),at,author:if observed{"Codex Resets"}else{"Tibo (@thsottiaux)"}.into(),text,translation:string(event,"display_text"),observed});}}
+            if event["reset_type"] == "banked" {
+                // Enrich a confirmed item from the primary endpoint, but do not
+                // promote an arbitrary Banked tweet into a confirmed issuance.
+                let id=string(event,"tweet_id");
+                if trusted(&event_url) {if let Some(notice)=history.iter_mut().find(|n|n.id==id&&n.kind=="reset_card") {if let Some(post)=notice.posts.iter_mut().find(|p|p.url==event_url){post.translation=string(event,"display_text");}}}
+                continue;
+            }
             if event["reset_type"] != "regular" {continue;}
             let url = string(event, "tweet_url");
             if !observed && !trusted(&url) {
@@ -667,6 +715,7 @@ fn enrich_codex(view: &mut View, bytes: &[u8]) -> Result<()> {
             history.retain(|notice| notice.id != id);
             history.push(Notice {
                 id,
+                kind: "usage_reset".into(),
                 at: announced_at,
                 announced_at,
                 bound: Bound::At,
@@ -719,13 +768,14 @@ pub(crate) fn parse_codex(status_bytes: &[u8], localized_bytes: &[u8], at: f64) 
     let official = latest["source"]["type"] == "x_post"
         && latest["source"]["author"] == "thsottiaux"
         && trusted(&latest_url);
-    if latest["reset_type"] == "regular" && (observed || official) {
+    if matches!(latest["reset_type"].as_str(),Some("regular"|"banked")) && (observed || official) {
         if let Some(time) = timestamp(&latest["announced_at"]) {
             let id = string(latest, "id");
             let original = string(latest, "text");
             if !id.is_empty() && !original.is_empty() {
                 view.history.push(Notice {
                     id,
+                    kind:if latest["reset_type"]=="banked"{"reset_card"}else{"usage_reset"}.into(),
                     at: time,
                     announced_at: time,
                     completed: true,
@@ -752,7 +802,7 @@ pub(crate) fn parse_codex(status_bytes: &[u8], localized_bytes: &[u8], at: f64) 
         }
     }
     if scheduled["status"] == "scheduled"
-        && scheduled["reset_type"] == "regular"
+        && matches!(scheduled["reset_type"].as_str(),Some("regular"|"banked"))
         && scheduled["source"]["type"] == "x_post"
         && scheduled["source"]["author"] == "thsottiaux"
         && trusted(&url)
@@ -761,6 +811,7 @@ pub(crate) fn parse_codex(status_bytes: &[u8], localized_bytes: &[u8], at: f64) 
             let original = string(scheduled, "text");
             let notice = Notice {
                 id: string(scheduled, "id"),
+                kind: if scheduled["reset_type"]=="banked"{"reset_card"}else{"usage_reset"}.into(),
                 at: time,
                 announced_at: timestamp(&scheduled["announced_at"]).unwrap_or(0.),
                 bound: codex_bound(&original),
@@ -846,10 +897,14 @@ fn fetch(
     at: f64,
 ) -> Result<View> {
     allow_request(source, stop, requested)?;
+    if source == Source::NextReset {
+        return nextreset::fetch(previous, etags, stop, requested, at);
+    }
     let primary = response(source.api(), etags, stop)?;
     let mut next = match (source, primary) {
         (Source::Divin, Some(bytes)) => parse_divin(&bytes, at)?,
         (Source::CodexResets, Some(bytes)) => parse_codex(&bytes, &[], at)?,
+        (Source::NextReset, Some(_)) => unreachable!(),
         (_, None) => {
             let mut view = previous.clone();
             view.checked_at = at;
@@ -1052,7 +1107,9 @@ impl Service {
                         }
                         let wanted = requested.lock().unwrap();
                         if wanted.enabled && wanted.source == settings.source {
-                            let success = result.is_ok();
+                            let success = result.as_ref().is_ok_and(|fetched| {
+                                fetched.source != Source::NextReset || fetched.checked_at > 0. && fetched.error.is_empty()
+                            });
                             match result {
                                 Ok(fetched) => view = fetched,
                                 Err(error) => {
@@ -1115,9 +1172,20 @@ pub fn inspect(_paths: &Paths, source: Source) -> Result<()> {
         None,
         now(),
     )?;
+    let antigravity = view.antigravity.as_ref().map(|feed| json!({
+        "source_url": feed.source_url(),
+        "checked_at": feed.checked_at,
+        "upstream_stale": feed.outdated(now()),
+        "events_count": feed.events.len(),
+        "explicit_reset_at": feed.active(now()).map(|notice| notice.at),
+        "latest_completed_at": feed.history.iter().filter(|notice| notice.completed)
+            .map(|notice| notice.at).max_by(f64::total_cmp),
+        "bell": format!("{:?}", feed.badge(now(),true).0),
+        "error": feed.error,
+    }));
     println!(
         "{}",
-        json!({"source":source.label(),"api":source.api(),"explicit_reset_at":view.current.as_ref().map(|notice|notice.at),"bound":view.current.as_ref().map(|notice|notice.bound),"post_count":view.current.as_ref().map(|notice|notice.posts.len()).unwrap_or(0),"translation_available":view.current.as_ref().is_some_and(|notice|notice.posts.iter().any(|post|!post.translation.is_empty())),"history_count":view.history.len(),"latest_completed_at":view.history.iter().filter(|notice|notice.completed).map(|notice|notice.at).max_by(f64::total_cmp),"bell":format!("{:?}",view.badge(now(),true).0),"error":view.error})
+        json!({"source":source.label(),"api":source.api(),"explicit_reset_at":view.active(now()).map(|notice|notice.at),"notice_kind":view.current.as_ref().map(|notice|&notice.kind),"bound":view.current.as_ref().map(|notice|notice.bound),"post_count":view.current.as_ref().map(|notice|notice.posts.len()).unwrap_or(0),"translation_available":view.current.as_ref().is_some_and(|notice|notice.posts.iter().any(|post|!post.translation.is_empty())),"checked_at":view.checked_at,"upstream_stale":view.outdated(now()),"events_count":view.events.len(),"history_count":view.history.len(),"latest_completed_at":view.history.iter().filter(|notice|notice.completed).map(|notice|notice.at).max_by(f64::total_cmp),"bell":format!("{:?}",view.badge(now(),true).0),"error":view.error,"antigravity":antigravity})
     );
     Ok(())
 }
@@ -1264,6 +1332,23 @@ mod tests {
         assert!(view.active(at() + STALE_AFTER + 1.).is_none());
     }
     #[test]
+    fn divin_reset_card_forecast_keeps_the_deadline_and_event_type() {
+        let mut value=event();
+        value["type"]=json!("reset_card");
+        value["announcedAt"]=json!("2026-11-11T06:57:08Z");
+        value["forecast"]=json!({"at":"2026-11-13T08:00:00Z","bound":"before","expression":"Thursday","assumedZone":false});
+        let now=timestamp(&json!("2026-11-12T16:47:00Z")).unwrap();
+        let view=parse_divin(&serde_json::to_vec(&json!({"events":[value]})).unwrap(),now).unwrap();
+        let notice=view.active(now).expect("reset-card deadline should be shown");
+        assert_eq!(notice.kind,"reset_card");assert_eq!(notice.bound,Bound::Before);
+        assert_eq!(notice.at,timestamp(&json!("2026-11-13T08:00:00Z")).unwrap());
+        assert!(notice.short(now,true).starts_with('≤'));
+        assert!(view.tooltip(now,true).contains("预计重置卡发放"));
+        assert_eq!(view.badge(now,true).0,Bell::Neutral);
+        let deadline=notice.at;let mut refreshed=view.clone();refreshed.checked_at=deadline-3600.;
+        assert_eq!(refreshed.badge(deadline-3600.,true).0,Bell::Upcoming);
+    }
+    #[test]
     fn uncertain_historical_completed_and_other_product_events_are_not_predictions() {
         for field in ["timezone", "history", "completed", "claude", "url", "vague"] {
             let mut value = event();
@@ -1296,7 +1381,7 @@ mod tests {
         assert!(view.history.iter().all(|notice| notice.id != "1"));
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.enabled);
-        assert_eq!(settings.source, Source::CodexResets);
+        assert_eq!(settings.source, Source::NextReset);
         assert_eq!(settings.check_minutes, 5);
         settings.check_minutes = 0;
         settings.clamp();
@@ -1306,7 +1391,7 @@ mod tests {
         assert_eq!(settings.check_minutes, 60);
         assert_eq!(
             serde_json::from_str::<Source>("\"future_source\"").unwrap(),
-            Source::CodexResets
+            Source::NextReset
         );
     }
     fn codex() -> (Value, Value) {
@@ -1339,6 +1424,20 @@ mod tests {
         assert!(parse(&locale).current.unwrap().posts[0]
             .translation
             .is_empty());
+    }
+    #[test]
+    fn codex_resets_accepts_trusted_banked_schedules_and_latest_issuance() {
+        let (mut status,mut locale)=codex();
+        status["data"]["scheduled_reset"]["reset_type"]=json!("banked");
+        status["data"]["latest_reset"]=json!({"id":"3","reset_type":"banked","announced_at":"2026-10-25T05:00:00Z","text":"Banked 1/2","source":{"type":"x_post","author":"thsottiaux","url":"https://x.com/thsottiaux/status/3"}});
+        locale["events"]=json!([{"tweet_id":"3","reset_type":"banked","source":"webhook","announced_at":"2026-10-25T05:00:00Z","text":"Banked 1/2","display_text":"已储存 1/2","tweet_url":"https://x.com/thsottiaux/status/3"},{"tweet_id":"4","reset_type":"banked","source":"webhook","announced_at":"2026-10-25T05:30:00Z","text":"May be a reset","tweet_url":"https://x.com/thsottiaux/status/4"}]);
+        let view=parse_codex(&serde_json::to_vec(&status).unwrap(),&serde_json::to_vec(&locale).unwrap(),at()).unwrap();
+        assert_eq!(view.current.as_ref().unwrap().kind,"reset_card");
+        let completed=view.history.iter().find(|n|n.id=="3").unwrap();
+        assert_eq!(completed.kind,"reset_card");assert!(completed.completed);assert_eq!(completed.posts[0].translation,"已储存 1/2");
+        assert!(!view.history.iter().any(|n|n.id=="4"));
+        status["data"]["scheduled_reset"]["source"]["url"]=json!("https://example.com/untrusted");
+        assert!(parse_codex(&serde_json::to_vec(&status).unwrap(),&[],at()).unwrap().current.is_none());
     }
     #[test]
     fn codex_explicit_null_is_valid_but_missing_or_wrong_typed_schedule_fails() {
@@ -1407,11 +1506,11 @@ mod tests {
     #[test]
     fn codex_probability_and_unverified_sources_never_become_reset_times() {
         let (status, locale) = codex();
-        for field in ["null", "banked", "observed", "author"] {
+        for field in ["null", "unknown", "observed", "author"] {
             let mut value = status.clone();
             match field {
                 "null" => value["data"]["scheduled_reset"]["scheduled_for"] = Value::Null,
-                "banked" => value["data"]["scheduled_reset"]["reset_type"] = json!("banked"),
+                "unknown" => value["data"]["scheduled_reset"]["reset_type"] = json!("other"),
                 "observed" => {
                     value["data"]["scheduled_reset"]["source"]["type"] = json!("observed")
                 }

@@ -24,18 +24,20 @@ impl Execution {
     }
     pub fn short(&self) -> String {
         if self.model.is_empty() { return String::new(); }
+        let claude = short_claude_model(&self.model);
+        let separator = if claude.is_some() { " " } else { " · " };
         let model = self.model.strip_prefix("gpt-").unwrap_or(&self.model);
-        let model = model.split('-').map(|s| {
+        let model = claude.unwrap_or_else(|| model.split('-').map(|s| {
             if matches!(s, "sol" | "astra" | "luna" | "terra") {
                 let mut chars = s.chars();
                 format!("{}{}", chars.next().unwrap().to_uppercase(), chars.as_str())
             } else { s.into() }
-        }).collect::<Vec<_>>().join(" ");
+        }).collect::<Vec<_>>().join(" "));
         let effort = match self.effort.as_str() {
             "none" => "Off", "minimal" => "Min", "low" => "L", "medium" => "M",
             "high" => "H", "xhigh" => "XH", "max" => "Max", "ultra" => "Ultra", other => other,
         };
-        format!("{model}{}{}", if effort.is_empty() { String::new() } else { format!(" · {effort}") }, if self.fast() { " ⚡" } else { "" })
+        format!("{model}{}{}", if effort.is_empty() { String::new() } else { format!("{separator}{effort}") }, if self.fast() { " ⚡" } else { "" })
     }
     pub fn tooltip(&self) -> String {
         let zh = crate::locale::chinese();
@@ -47,6 +49,20 @@ impl Execution {
         };
         format!("{}: {}\n{}: {}\nFast: {tier}{}", if zh { "模型" } else { "Model" }, if self.model.is_empty() { unknown } else { &self.model }, if zh { "推理强度" } else { "Reasoning effort" }, if self.effort.is_empty() { unknown } else { &self.effort }, self.service_tier.as_ref().map(|v| format!(" ({v})")).unwrap_or_default())
     }
+}
+
+fn short_claude_model(model: &str) -> Option<String> {
+    let mut parts = model.strip_prefix("claude-")?.split('-');
+    let family = match parts.next()? {
+        "sonnet" => "Son",
+        "opus" => "Opus",
+        "haiku" => "Hai",
+        _ => return None,
+    };
+    let version: Vec<_> = parts.take(2).take_while(|part| {
+        !part.is_empty() && part.len() <= 2 && part.bytes().all(|byte| byte.is_ascii_digit())
+    }).collect();
+    Some(format!("{family}{}", version.join(".")))
 }
 
 pub fn countdown(reset: f64, at: f64) -> String {
@@ -82,5 +98,12 @@ mod tests {
         assert!(!next.fast());
         assert_eq!(countdown(8300., 0.), "2h19m");
         assert_eq!(countdown(0., 20.), "0m");
+    }
+
+    #[test]
+    fn claude_display_names_fit_the_bar() {
+        let execution = Execution { model: "claude-sonnet-5-5".into(), effort: "high".into(), service_tier: None };
+        assert_eq!(execution.short(), "Son5.5 H");
+        assert_eq!(short_claude_model("claude-haiku-4-5-20251001").as_deref(), Some("Hai4.5"));
     }
 }

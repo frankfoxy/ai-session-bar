@@ -198,6 +198,7 @@ impl Rpc {
             .append(true)
             .open(self.paths.runtime.join("rust-desktop-stderr.log"))?;
         let mut child = Command::new(node)
+            .arg("--max-semi-space-size=2")
             .arg(adapter)
             .env("CODEX_APP_TOOLS_PIPE_PATH", &self.pipe)
             .stdin(Stdio::piped())
@@ -449,13 +450,27 @@ impl Workers {
             let mut capacity_fallback=crate::capacity_retry::NativeFallback::default();
             let mut tracked:Vec<String>=s.lock().unwrap().recent.busy_metrics.iter().map(|row|row.id.clone()).collect();
             let mut attention_cache=std::collections::HashMap::new();
+            let mut was_online = false;
             while !done.load(Ordering::Relaxed) {
                 let cfg=s.lock().unwrap().refresh_options.clone();
                 let forced=s.lock().unwrap().quota_at<0.;
+                // Release the Node adapter when the desktop is gone. A
+                // minimized window still has bounds and keeps its connection.
+                let host = s.lock().unwrap().host;
+                let online = unsafe { crate::host::bounds(host) }.is_some();
+                let reconnected = online && !was_online;
+                if online != was_online {
+                    list_retry.success();
+                    quota_retry.success();
+                    was_online = online;
+                }
+                if !online {
+                    rpc.close();
+                }
                 // A pending manual quota refresh stays flagged until success;
                 // it must not keep refreshing a healthy chat list every second.
-                let list_due = if list_retry.pending() { list_retry.due() } else { (forced && !quota_retry.pending()) || gate.due(events.generation(),cfg.list_secs,cfg.fallback_secs) };
-                let quota_due = if quota_retry.pending() { quota_retry.due() } else { forced || last_quota.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) };
+                let list_due = if list_retry.pending() { list_retry.due() } else { reconnected || (online && forced && !quota_retry.pending()) || gate.due(events.generation(),cfg.list_secs,cfg.fallback_secs) };
+                let quota_due = online && (if quota_retry.pending() { quota_retry.due() } else { reconnected || forced || last_quota.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) });
                 if !list_due && !quota_due {
                     if list_retry.pending() || quota_retry.pending() { events.wait(events.generation(),Duration::from_secs(1)); }
                     else { gate.pause(&events,cfg.list_secs); }
@@ -465,7 +480,12 @@ impl Workers {
                 if list_due {
                 gate.mark(events.generation());
                 let requested=list_limit.request(Instant::now());
-                match rpc.read_tool("list_threads",json!({"limit":requested}),&ctx).and_then(|mut payload|{
+                let list = if online {
+                    rpc.read_tool("list_threads",json!({"limit":requested}),&ctx)
+                } else {
+                    Err(anyhow::anyhow!("Codex Desktop is disconnected"))
+                };
+                match list.and_then(|mut payload|{
                     let history=history_statuses(|cursor,limit|{
                         let mut args=json!({"mode":"history","source":"codex","hostId":"local","limit":limit});
                         if let Some(cursor)=cursor {args["cursor"]=json!(cursor);}
@@ -495,12 +515,11 @@ impl Workers {
                         }
                         live.recent=std::sync::Arc::new(recent);
                     },
-                    Err(e)=>{let error=format!("{e:#}");list_limit.failed(requested,&error,Instant::now());list_retry.failed();
+                    Err(e)=>{let error=format!("{e:#}");if online {list_limit.failed(requested,&error,Instant::now());list_retry.failed();}
                         // Without the desktop window, retain a useful current local
                         // list from SQLite. It remains explicitly stale: local
                         // metadata cannot prove that no Codex writer is active.
-                        let host=s.lock().unwrap().host;let offline=unsafe{crate::host::bounds(host).is_none()};
-                        let local=if offline{store.recent(&json!({})).ok()}else{None};
+                        let local=if !online{store.recent(&json!({})).ok()}else{None};
                         let mut live=s.lock().unwrap();if let Some(mut local)=local{local.stale=true;local.error=error;local.carry_read_state(&live.recent);local.apply_opened(&mut live.opened_results);live.recent=std::sync::Arc::new(local);}else{let recent=std::sync::Arc::make_mut(&mut live.recent);recent.stale=true;recent.error=error;}
                     }
                 }
@@ -560,8 +579,14 @@ impl Workers {
                             Ok("Refreshing account limits…".into())
                         }
                         Action::Navigate(ref id) => {
+                            let hwnd = s.lock().unwrap().host;
+                            if hwnd != 0 {
+                                anyhow::ensure!(
+                                    unsafe { crate::host::focus(windows::Win32::Foundation::HWND(hwnd as *mut _)) },
+                                    "Could not bring Codex to the foreground"
+                                );
+                            }
                             if let Some(project)=store.unique_project_name(id) {
-                                let hwnd=s.lock().unwrap().host;
                                 let _=crate::host::expand_project(hwnd,&project);
                             }
                             let value =
@@ -605,6 +630,9 @@ impl Workers {
                 })();
                 let mut live = s.lock().unwrap();
                 if capacity_action {if let Err(error)=&result {live.capacity_retry.last_error=format!("{error:#}").chars().take(300).collect();}}
+                if let Action::Navigate(id) = &action {
+                    live.codex_navigation_result = Some((id.clone(), result.as_ref().map(|_| ()).map_err(|error| format!("{error:#}"))));
+                }
                 live.action_note = match result {
                     Ok(note) => note,
                     Err(e) => format!("Action failed: {e:#}"),
