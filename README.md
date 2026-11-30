@@ -56,9 +56,11 @@
 
 在「设置 → 扩展 → 消息提醒」选择等待输入、失败、完成或额度重置等事件。飞书卡片以会话标题开头，用应用图标、机器名和标签区分来源，并分区显示本轮提问与回复。也支持飞书群自定义机器人和微信 Server酱 Turbo 通知。
 
-下面是手机飞书实际收到的一条 Antigravity 通知（截取卡片正文）。提问和回答分开显示，底部可以打开原会话，也可以点「回复」继续这段对话。
+卡片顶部左侧是**原会话的图标和标题**，右侧是**来源应用图标**，下一行显示标签和状态。点击下图可放大查看。Codex 和 Antigravity 两张是手机实收截图，已隐去机器名。Claude 一栏用示例对话展示卡头样式。
 
-![手机飞书收到的 Antigravity 通知，含本轮提问、回答、打开会话和回复按钮](assets/images/feishu-notification-received.png)
+| Codex · 实收截图 | Antigravity · 实收截图 | Claude Desktop · 样式示例 |
+| --- | --- | --- |
+| [![Codex 通知，左侧为 codex session bar 会话标题，右侧为 Codex 图标](assets/images/feishu-notification-codex.png)](assets/images/feishu-notification-codex.png) | [![Antigravity 通知，左侧为 HPSRAMC 会话标题，右侧为 Antigravity 图标](assets/images/feishu-notification-received.png)](assets/images/feishu-notification-received.png) | [![Claude 通知样式示例，左侧为整理发布清单，右侧为橙底 Claude 图标](assets/images/feishu-notification-claude-example.png)](assets/images/feishu-notification-claude-example.png) |
 
 配对飞书应用机器人后，也可以长按通知，引用回复到原会话。Antigravity 支持文字和原生图片附件，Codex 支持文字和本地图片引用，Claude Desktop 卡片提供可用的会话跳转链接。
 
@@ -116,4 +118,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -Check
 
 [变更日志](CHANGELOG.md) · [开发与故障排查](DEVELOPMENT.md) · [参与贡献](CONTRIBUTING.md) · [打包与发布](RELEASING.md) · [更多界面截图](assets/images)
 
-飞书通知截图来自实际测试，其余界面截图使用示例数据。Emoji 数据来自 Unicode。[许可说明](UNICODE-LICENSE.txt)
+Emoji 数据来自 Unicode。[许可说明](UNICODE-LICENSE.txt)
