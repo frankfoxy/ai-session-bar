@@ -1,4 +1,140 @@
 impl App {
+    unsafe fn draw_narrow_antigravity_bar(
+        &self,
+        live: &crate::Shared,
+        width: f32,
+        area: &mut impl FnMut(Hit, D2D_RECT_F),
+    ) {
+        let provider = Provider::Antigravity;
+        let p = &self.painter;
+        let badge = rect(3., 6., 22., 22.);
+        if width < 72. {
+            p.source_badge(provider, badge, 14., SourceBadgeStyle::BarIcon);
+            area(Hit::Title, rect(0., 0., width, 34.));
+            return;
+        }
+
+        let (icon, title, _, tok, speed) = self.bar_text(live);
+        if icon.is_empty() {
+            p.source_badge(provider, badge, 14., SourceBadgeStyle::BarIcon);
+        } else {
+            p.label(&icon, rect(2., 3., 27., 27.), 17., TEXT, true);
+        }
+        area(if self.current_icon_target(live).is_some() { Hit::Icon } else { Hit::Title }, badge);
+        let gear = width - 25.;
+        let start = 30.;
+        let grip = width >= 94.;
+        let content = gear - start - if grip { 18. } else { 0. };
+        let title_width = (content - ag_quota_hover::SUMMARY_WIDTH).clamp(24., 38.).min(content);
+        let mut spare = content - title_width;
+        let mut take = |w| {
+            if w > spare { return false; }
+            spare -= w;
+            true
+        };
+
+        let quota = take(ag_quota_hover::SUMMARY_WIDTH);
+        let model = self.ag_bar_model(live).and_then(|selected| {
+            let label = crate::antigravity::short_model_label(selected);
+            let w = p.width(&label, 11.) + 8.;
+            take(w).then_some((selected, label, w))
+        });
+        let activity = self.bar_activity(live).filter(|_| take(20.));
+        let unread = self.displayed_new_results(live);
+        let new_result = unread > 0 && take(13.);
+        let chips: Vec<_> = self.bar_providers(live).map(|source| {
+            let (count, stale, tip) = self.provider_busy(live, source);
+            let label = Self::busy_count_text(count, stale);
+            let w = self.busy_chip_width(&label);
+            (source, count, label, tip, w)
+        }).collect();
+        let own = chips.iter().find(|(source, ..)| *source == provider)
+            .filter(|(_, _, _, _, w)| take(*w + 3.));
+        let tokens = self.ag_metrics(live).is_some_and(|metrics| metrics.output.is_some())
+            .then(|| p.width(&tok, 11.) + 7.).filter(|&w| take(w));
+        let notice = self.public_reset_view(live, provider).filter(|_| take(23.));
+        let at = now();
+        let resets = quota_reset::upcoming(live, provider, &[], at);
+        let reset = resets.first().filter(|_| take(quota_reset::BADGE_WIDTH));
+        let speed_width = (!speed.is_empty()).then(|| p.width(&speed, 11.) + 7.).filter(|&w| take(w));
+        let all_chips = own.is_some() && take(chips.iter().filter(|(source, ..)| *source != provider)
+            .map(|(_, _, _, _, w)| *w + 3.).sum());
+
+        let mut x = start;
+        let tw = (title_width + spare).min((p.width(&title, 11.) + 5.).max(title_width));
+        area(Hit::Title, rect(x, 2., tw, 30.));
+        p.label(&title, rect(x, 2., tw, 30.), 11., TEXT, false);
+        x += tw;
+        if new_result {
+            area(Hit::NewResults(unread), rect(x, 2., 13., 30.));
+            p.circle(x + 6.5, 17., 3.3, NEW_RESULT);
+            x += 13.;
+        }
+        for (source, count, label, tip, w) in chips.iter().filter(|(source, ..)| {
+            if *source == provider { own.is_some() } else { all_chips }
+        }) {
+            let r = rect(x, 6., *w, 22.);
+            area(Hit::ProviderBusy(*source, tip.clone()), r);
+            p.source_badge(*source, r, x + 12., SourceBadgeStyle::BarCount);
+            let tone = if count.is_some_and(|n| n > 0) { ORANGE } else { MUTED };
+            p.label(label, rect(x + 23., 6., *w - 26., 22.), 11., tone, false);
+            x += *w + 3.;
+        }
+        if grip {
+            area(Hit::Grip, rect(x, 2., 18., 30.));
+            for dx in [6., 11.] {
+                for dy in [12., 17., 22.] { p.circle(x + dx, dy, 1., MUTED); }
+            }
+            x += 18.;
+        }
+        if let Some((label, detail)) = activity {
+            area(Hit::Info(detail), rect(x, 2., 20., 30.));
+            p.activity_icon(&label, x + 9., 17., false);
+            x += 20.;
+        }
+        let zh = crate::locale::chinese();
+        for (w, text, tip) in [
+            (tokens, &tok, if zh { "最近一次完成的模型调用 · 输出词元" } else { "Last completed model call · Output tokens" }),
+            (speed_width, &speed, if zh { "实时输出词元/秒" } else { "Live output tokens/sec" }),
+        ] {
+            if let Some(w) = w {
+                let r = rect(x, 2., w - 4., 30.);
+                area(Hit::Info(tip.into()), r);
+                p.label(text, r, 11., MUTED, false);
+                x += w;
+            }
+        }
+        if let Some((selected, label, w)) = model {
+            let r = rect(x, 2., w - 4., 30.);
+            area(Hit::Info(self.ag_model_tooltip(live, selected)), r);
+            p.model_label(&label, r, 11.);
+            x += w;
+        }
+        if quota {
+            area(Hit::AntigravityQuota, rect(x, 2., ag_quota_hover::SUMMARY_WIDTH, 30.));
+            p.ag_quota_summary(&live.antigravity_quota, x);
+            x += ag_quota_hover::SUMMARY_WIDTH;
+        }
+        if let Some(view) = notice {
+            let tone = match view.badge(at, zh).0 {
+                crate::reset_notice::Bell::Upcoming => ORANGE,
+                crate::reset_notice::Bell::Reset => GREEN,
+                _ => MUTED,
+            };
+            area(Hit::ResetNotice(view.tooltip(at, zh)), rect(x, 2., 23., 30.));
+            p.notice_bell_scaled(x + 2., 8., tone, 0.8);
+            x += 23.;
+        }
+        if let Some(reset) = reset {
+            let r = rect(x, 5., quota_reset::BADGE_WIDTH - 5., 24.);
+            area(Hit::Info(quota_reset::tooltip(&resets, at, zh)), r);
+            p.fill(r, 0x44321f, 5.);
+            p.label(&reset.countdown(at), r, 11., ORANGE, false);
+        }
+        area(Hit::Preferences, rect(gear, 3., 24., 28.));
+        p.settings_gear(gear + 5., 8., 0.8, MUTED);
+    }
+
     fn antigravity_at(live: &crate::Shared, host: isize) -> Option<&crate::antigravity::Desktop> {
         if host == 0 || !live.antigravity_enabled {
             return None;
@@ -116,6 +252,29 @@ impl App {
         width
     }
 
+    unsafe fn finish_bar_drag(&mut self, window: HWND, original: [i32; 4], scale: f32) {
+        let Some(dock) = self.bar_host(window) else { return };
+        let (Some(current), Some(host)) = (host::bounds(window.0 as isize), host::bounds(dock)) else { return };
+        let offset = [
+            ((current[0] - host[0]) as f32 / scale).round() as i32,
+            ((current[1] - host[1]) as f32 / scale).round() as i32,
+        ];
+        let live = self.snapshot();
+        if Self::antigravity_at(&live, dock).is_some() {
+            if antigravity_dock_drop(current, original, host, scale) {
+                self.satellite_offsets.remove(&dock);
+            } else {
+                self.satellite_offsets.insert(dock, offset);
+            }
+            self.place_docked_bar(window, dock, host, &live);
+        } else if dock == live.host {
+            self.settings.host_offset = Some(offset);
+            self.settings();
+        } else {
+            self.satellite_offsets.insert(dock, offset);
+        }
+    }
+
     unsafe fn place_docked_bar(
         &mut self,
         window: HWND,
@@ -128,15 +287,9 @@ impl App {
         let natural_width = self.measure_at(host, live);
         let scaled = |v: i32| (v as f32 * dpi).round() as i32;
         let offset = self.satellite_offsets.get(&host).copied();
-        let (slot, offset) = if let Some(desktop) = Self::antigravity_at(live, host) {
-            (
-                desktop.slot.unwrap_or([0; 4]),
-                offset.or_else(|| {
-                    (live.antigravity_desktop.hwnd == host)
-                        .then_some(self.ag_host_offset)
-                        .flatten()
-                }),
-            )
+        let antigravity = Self::antigravity_at(live, host);
+        let (mut slot, offset) = if let Some(desktop) = antigravity {
+            (desktop.slot.unwrap_or([0; 4]), offset)
         } else if host == live.host {
             (
                 live.slot.filter(|_| live.slot_host == host)
@@ -166,42 +319,59 @@ impl App {
         };
         let claude = Self::provider_at(live, host) == Provider::Claude;
         let host_width = ((bounds[2]-bounds[0]) as f32/dpi).floor() as i32;
+        if antigravity.is_some() {
+            // Cached UI Automation bounds may refer to the window's old width.
+            let controls = (host_width - 140).max(0);
+            slot[0] = slot[0].clamp(0, controls);
+            slot[2] = slot[2].clamp(0, controls);
+        }
         let slot_width = (slot[2]-slot[0]).min(host_width);
         if claude && host_width < 28 {
             if IsWindowVisible(window).as_bool() { let _ = ShowWindow(window, SW_HIDE); }
             return;
         }
         let below_header = claude && slot_width < 28;
+        let ag_fits = antigravity.is_some() && slot_width >= 28 && slot[3] - slot[1] >= self.height;
         let width = if below_header {
             natural_width.min(190).min((host_width - 24).max(28))
-        } else if claude {
+        } else if claude || ag_fits && offset.is_none() {
             natural_width.min(slot_width)
         } else {
             natural_width
         };
-        let (w,h) = (scaled(width), scaled(self.height));
-        let in_slot = (bounds[0] + scaled(slot[0]+slot[2])/2-w/2,
-            bounds[1] + scaled(slot[1]+slot[3])/2-h/2);
+        let [left, top, right, bottom] = [
+            bounds[0] + scaled(slot[0]), bounds[1] + scaled(slot[1]),
+            bounds[0] + scaled(slot[2]), bounds[1] + scaled(slot[3]),
+        ];
+        let mut w = scaled(width);
+        let h = scaled(self.height);
+        if ag_fits && offset.is_none() {
+            w = w.min(right - left);
+        }
+        let centered = (bounds[0] + bounds[2] - w) / 2;
+        let in_slot_x = if antigravity.is_some() {
+            centered.clamp(left, (right - w).max(left))
+        } else {
+            left + (right - left - w) / 2
+        };
+        let in_slot = (in_slot_x, top + (bottom - top - h) / 2);
         let fallback = if below_header {
             ((bounds[2]-scaled(12)-w).max(bounds[0]), bounds[1]+scaled(48))
         } else if claude {
             in_slot
         } else {
-            ((bounds[0]+bounds[2]-w)/2,bounds[1]+scaled(64))
+            (centered, bounds[1]+scaled(64))
         };
         let (mut x, mut y) = if let Some([x, y]) = offset {
             (bounds[0] + scaled(x), bounds[1] + scaled(y))
-        } else if scaled(slot[2] - slot[0]) >= w {
+        } else if right - left >= w && (antigravity.is_none() || ag_fits) {
             in_slot
         } else {
             fallback
         };
         let in_header =
             x < bounds[2] && x + w > bounds[0] && y < bounds[1] + scaled(44) && y + h > bounds[1];
-        let safe = x >= bounds[0] + scaled(slot[0])
-            && x + w <= bounds[0] + scaled(slot[2])
-            && y >= bounds[1] + scaled(slot[1])
-            && y + h <= bounds[1] + scaled(slot[3]);
+        let safe = x >= left && x + w <= right && y >= top && y + h <= bottom;
         if (in_header || claude) && !safe {
             (x, y) = fallback;
         }
@@ -315,6 +485,15 @@ impl App {
     }
 }
 
+fn antigravity_dock_drop(bar: [i32; 4], original: [i32; 4], host: [i32; 4], scale: f32) -> bool {
+    let click_distance = (3. * scale).ceil() as i32;
+    let click = (bar[0] - original[0]).abs() <= click_distance
+        && (bar[1] - original[1]).abs() <= click_distance;
+    let center_x = bar[0] + (bar[2] - bar[0]) / 2;
+    let y = (bar[1] - host[1]) as f32 / scale;
+    click || ((host[0]..host[2]).contains(&center_x) && (-18. ..=42.).contains(&y))
+}
+
 unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     let module = GetModuleHandleW(None)?;
     let fixture = |title| CreateWindowExW(
@@ -327,6 +506,8 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     let id = "claude:local_41d07298-f489-4322-bb27-8cd18b9e0bd4";
     let label = "📌 Claude local fixture";
     let at = now();
+    let ag_id = "antigravity:7aa8f7cb-f0a7-4264-b470-4a8f822eee68";
+    let ag_label = "Antigravity test conversation";
     let mut window = crate::claude::Desktop::default();
     window.hwnd = claude.0 as isize;
     window.conversation = Some(id.into());
@@ -342,7 +523,30 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
         let mut live = app.state.lock().unwrap();
         live.host = codex.0 as isize;
         live.antigravity_enabled = true;
-        live.antigravity_desktop = crate::antigravity::Desktop { hwnd: ag.0 as isize, ..Default::default() };
+        live.antigravity_desktop = crate::antigravity::Desktop {
+            hwnd: ag.0 as isize,
+            conversation: Some(ag_id.into()),
+            label: ag_label.into(),
+            selected_model: Some(crate::antigravity::ModelSelection {
+                name: "Orchestrator Gemini 4 Neon Extra High".into(), effect_hint: None,
+            }),
+            ..Default::default()
+        };
+        live.antigravity = Arc::new(crate::antigravity::View {
+            detected: true, available: true,
+            rows: vec![Row { id: ag_id.into(), label: ag_label.into(), state: "Busy".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        live.antigravity_metrics = Arc::new(std::collections::HashMap::from([(ag_id.into(),
+            crate::antigravity::metrics::Presentation { output: Some(1374), live_rate: Some(30.) })]));
+        use crate::antigravity::quota::{Bucket, Group, View, Window};
+        live.antigravity_quota = Arc::new(View {
+            groups: vec![Group { name: "Gemini Models".into(), buckets: vec![
+                Bucket { label: "5h".into(), window: Window::FiveHours, remaining: Some(0.94), reset: Some(at + 7200.) },
+                Bucket { label: "7d".into(), window: Window::Weekly, remaining: Some(0.66), reset: Some(at + 259_200.) },
+            ] }],
+            ..Default::default()
+        });
         live.claude_enabled = true;
         live.claude = Arc::new(crate::claude::View {
             detected: true, available: true, desktops: vec![window],
@@ -396,6 +600,18 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     });
     app.bar_context.set(Some(ag.0 as isize));
     let ag_hits = capture(app, None, app.measure_bar() as u32, 34, &paths.runtime.join("rust-three-source-antigravity-bar.png"))?;
+    assert!(app.measure_bar() > 427);
+    let fitted = capture(app, None, 427, 34, &paths.runtime.join("rust-antigravity-docked-bar-427.png"))?;
+    assert!(fitted.iter().any(|area| area.hit == Hit::AntigravityQuota));
+    assert!(fitted.iter().any(|area| matches!(&area.hit, Hit::Info(tip) if tip.contains("Orchestrator Gemini 4 Neon"))));
+    assert!(fitted.iter().any(|area| matches!(&area.hit, Hit::ProviderBusy(Provider::Antigravity, _))));
+    assert!(fitted.iter().any(|area| matches!(&area.hit, Hit::Info(tip) if tip.ends_with("Output tokens") || tip.ends_with("输出词元"))));
+    assert!(fitted.iter().all(|area| area.r.left >= 0. && area.r.right <= 427.));
+    let narrow = capture(app, None, 180, 34, &paths.runtime.join("rust-antigravity-docked-bar-180.png"))?;
+    for hit in [Hit::Title, Hit::Grip, Hit::AntigravityQuota, Hit::Preferences] {
+        assert!(narrow.iter().any(|area| area.hit == hit));
+    }
+    assert!(narrow.iter().all(|area| area.r.left >= 0. && area.r.right <= 180.));
     app.bar_context.set(None);
     app.state.lock().unwrap().reset_notice = saved_notice;
     assert!(ag_hits.iter().any(|area| area.hit == Hit::AntigravityQuota
@@ -429,6 +645,50 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     let owner_bounds = host::bounds(claude.0 as isize).unwrap();
     let fallback_bounds = host::bounds(anchor.0 as isize).unwrap();
     assert!(fallback_bounds[1] > owner_bounds[1] && fallback_bounds[2] <= owner_bounds[2]);
+
+    let ag_host = ag.0 as isize;
+    let ag_window = app.docked_bars[&ag_host].0;
+    let _ = ShowWindow(ag, SW_SHOWNOACTIVATE);
+    SetWindowPos(ag, HWND_TOP, 0, 0, 1200, 120, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)?;
+    let ag_bounds = host::bounds(ag_host).unwrap();
+    let bar_bounds = || host::bounds(ag_window.0 as isize).unwrap();
+    app.state.lock().unwrap().antigravity_desktop.slot = Some([100, 1, 1000, 36]);
+    let wide = app.snapshot();
+    app.place_docked_bar(ag_window, ag_host, ag_bounds, &wide);
+    let centered = bar_bounds();
+    assert!((centered[0] + centered[2] - ag_bounds[0] - ag_bounds[2]).abs() <= 2,
+        "Antigravity should align to the window center when the title bar has room");
+    let ag_slot = [220, 2, 400, 42];
+    app.state.lock().unwrap().antigravity_desktop.slot = Some(ag_slot);
+    let ag_live = app.snapshot();
+    let scale = GetDpiForWindow(ag).max(96) as f32 / 96.;
+    let scaled = |dip: i32| (dip as f32 * scale).round() as i32;
+    let visible_in_slot = |bar: [i32; 4]| {
+        bar[0] >= ag_bounds[0] + scaled(ag_slot[0])
+            && bar[2] <= ag_bounds[0] + scaled(ag_slot[2])
+            && bar[1] >= ag_bounds[1] + scaled(ag_slot[1])
+            && bar[3] <= ag_bounds[1] + scaled(ag_slot[3])
+    };
+    app.place_docked_bar(ag_window, ag_host, ag_bounds, &ag_live);
+    let titlebar = bar_bounds();
+    assert!(visible_in_slot(titlebar), "Antigravity should compact to fit a narrow slot");
+    let position = |x, y| SetWindowPos(ag_window, HWND_TOP, ag_bounds[0] + scaled(x), ag_bounds[1] + scaled(y),
+        0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    position(250, 110)?;
+    app.finish_bar_drag(ag_window, titlebar, scale);
+    let floated = bar_bounds();
+    assert_eq!(app.satellite_offsets.get(&ag_host), Some(&[250, 110]));
+    assert!(floated[2] - floated[0] > titlebar[2] - titlebar[0]);
+    position(100, 20)?;
+    app.finish_bar_drag(ag_window, floated, scale);
+    assert!(!app.satellite_offsets.contains_key(&ag_host));
+    assert!(visible_in_slot(bar_bounds()), "Dropping near the header should snap to the safe slot");
+    position(250, 110)?;
+    app.finish_bar_drag(ag_window, titlebar, scale);
+    app.finish_bar_drag(ag_window, bar_bounds(), scale);
+    assert!(visible_in_slot(bar_bounds()), "Clicking the drag grip should restore docking");
+    app.state.lock().unwrap().antigravity_desktop.slot = None;
+
     let _ = DestroyWindow(claude);
     assert!(!IsWindow(anchor).as_bool());
     app.refresh_docked_bars(&live);

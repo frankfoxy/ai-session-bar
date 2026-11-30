@@ -295,6 +295,7 @@ enum Hit {
     PushTest(crate::push::Channel),
     PushEvent(crate::push::Event),
     PushTitle,
+    PushReplyToggle,
     PushSave,
     CheckUpdate,
     ProjectHome,
@@ -423,7 +424,7 @@ impl Painter {
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
         let target = factory.CreateDCRenderTarget(&props)?;
-        let codex = Self::source_image(include_bytes!("../assets/source-codex.png"))?;
+        let codex = Provider::crop_mark(include_bytes!("../assets/source-codex.png"))?;
         let codex_mask = image::GrayImage::from_fn(codex.width(), codex.height(), |x, y| image::Luma([codex[(x, y)][3]]));
         let antigravity_mark = Self::source_bitmap(&target, include_bytes!("../assets/source-antigravity.png"))?;
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
@@ -452,23 +453,8 @@ impl Painter {
             chinese,
         })
     }
-    fn source_image(png: &[u8]) -> Result<image::RgbaImage> {
-        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba8();
-        let (width, height) = image.dimensions();
-        let (mut left,mut top,mut right,mut bottom)=(width,height,0,0);
-        for (x,y,pixel) in image.enumerate_pixels() {
-            if pixel[3] != 0 {
-                left=left.min(x);
-                top=top.min(y);
-                right=right.max(x+1);
-                bottom=bottom.max(y+1);
-            }
-        }
-        anyhow::ensure!(right>left && bottom>top,"Empty provider icon");
-        Ok(image::imageops::crop_imm(&image, left, top, right-left, bottom-top).to_image())
-    }
     unsafe fn source_bitmap(target: &ID2D1DCRenderTarget, png: &[u8]) -> Result<SourceBitmap> {
-        let image = Self::source_image(png)?;
+        let image = Provider::crop_mark(png)?;
         let (width, height) = image.dimensions();
         let mut pixels=image.into_raw();
         for rgba in pixels.chunks_exact_mut(4) {
@@ -514,8 +500,7 @@ impl Painter {
             }
             Provider::Antigravity => &self.antigravity_mark,
             Provider::Claude => {
-                let radii = [6.8, 5.9, 6.7, 6.4, 5.5, 6.9, 6.2, 5.6, 6.8, 5.9, 6.7, 5.7];
-                for (spoke, radius) in radii.into_iter().enumerate() {
+                for (spoke, radius) in Provider::CLAUDE_RADII.into_iter().enumerate() {
                     let angle = spoke as f32 * std::f32::consts::TAU / 12.;
                     let (sin, cos) = angle.sin_cos();
                     self.line(center_x,center_y,
@@ -1047,7 +1032,6 @@ struct App {
     rows: Vec<Row>,
     source_filter: crate::antigravity::Filter,
     docked_host: isize,
-    ag_host_offset: Option<[i32; 2]>,
     antigravity_revision: u64,
     claude_revision: u64,
     claude_command: Option<std::sync::mpsc::Receiver<(bool, anyhow::Result<()>)>>,
@@ -1173,11 +1157,11 @@ fn tip_text(hit: &Hit, catalog: &Catalog) -> String {
         Hit::NewResults(count) => {
             return format!("{count} newly completed chats · blue dot = unread result · open chat to mark as read")
         }
-        Hit::Grip => "Drag session bar",
+        Hit::Grip => "Drag session bar · click to re-dock in Antigravity",
         Hit::Hide => "Hide to tray · restore from the tray icon or recent-chats shortcut",
         Hit::Preferences => "Settings · list size, shortcut and extensions",
         Hit::PushSettings | Hit::PushBack | Hit::PushToggle(_) | Hit::PushTest(_)
-        | Hit::PushEvent(_) | Hit::PushTitle | Hit::PushSave => return String::new(),
+        | Hit::PushEvent(_) | Hit::PushTitle | Hit::PushReplyToggle | Hit::PushSave => return String::new(),
         Hit::Numeric(_)=>"Click to enter a value · Enter applies · Escape cancels",
         Hit::RecentSort=>"Sort: recent use, disk space, total duration · click to change",
         Hit::RepairPanel=>"Session Manager · filter, clean and repair",
@@ -1409,7 +1393,6 @@ impl App {
             rows: Vec::new(),
             source_filter: Default::default(),
             docked_host: 0,
-            ag_host_offset: None,
             antigravity_revision: 0,
             claude_revision: 0,
             claude_command: None,
@@ -1662,6 +1645,22 @@ impl App {
         let row = desktop.conversation.as_ref()
             .and_then(|id| live.antigravity.rows.iter().find(|row| &row.id == id));
         crate::antigravity::conversation_model(Some(desktop), row)
+    }
+
+    fn ag_model_tooltip(&self, live: &crate::Shared, selected: &str) -> String {
+        let zh = crate::locale::chinese();
+        let label = if zh { "会话模型" } else { "Conversation model" };
+        let mut detail = format!("{label} · {selected}");
+        if let Some(hint) = self.ag_desktop(live)
+            .and_then(|desktop| desktop.selected_model.as_ref())
+            .and_then(|model| model.effect_hint.as_deref())
+        {
+            detail.push('\n');
+            detail.push_str(if zh && hint.trim_end_matches('.') == crate::antigravity::NEXT_TURN_MODEL_HINT {
+                "此模型用于 /btw 和本轮结束后发送的消息。"
+            } else { hint });
+        }
+        detail
     }
 
     fn claude_desktop<'a>(&self, live: &'a crate::Shared) -> Option<&'a crate::claude::Desktop> {
@@ -1933,16 +1932,20 @@ impl App {
         match kind {
             Some(Popup::Repair) => return self.draw_repair(width,height),
             None => {
+                let provider=self.active_provider(&live);
+                if provider == Provider::Antigravity && width + 0.5 < self.measure_bar_with(&live) as f32 {
+                    self.draw_narrow_antigravity_bar(&live, width, &mut area);
+                    return hits;
+                }
                 let (icon, title, busy, tok, speed) = self.bar_text(&live);
                 let current = self.current(&live);
-                let provider=self.active_provider(&live);
                 let both=self.displays_both_providers(&live);
                 if provider == Provider::Claude && width + 0.5 < self.measure_bar_with(&live) as f32 {
                     let badge = rect(3., 6., 22., 22.);
                     p.source_badge(provider, badge, 14., SourceBadgeStyle::BarIcon);
                     area(Hit::Title, rect(0., 0., width, 34.));
                     if width >= 72. {
-                        let tw = (width-60.).max(8.);
+                        let tw = (width - 60.).max(8.);
                         p.label(&title, rect(31.,2.,tw,30.),11.,TEXT,false);
                         area(Hit::Preferences,rect(width-25.,3.,24.,28.));
                         p.settings_gear(width-20.,8.,0.8,MUTED);
@@ -2053,19 +2056,7 @@ impl App {
                         let model = crate::antigravity::short_model_label(selected);
                         let w = p.width(&model,11.) + 2.;
                         p.model_label(&model,rect(x,2.,w,30.),11.);
-                        let label = if zh { "会话模型" } else { "Conversation model" };
-                        let mut detail = format!("{label} · {selected}");
-                        if let Some(hint) = self.ag_desktop(&live)
-                            .and_then(|desktop| desktop.selected_model.as_ref())
-                            .and_then(|model| model.effect_hint.as_deref())
-                        {
-                            let hint = if zh && hint.trim_end_matches('.') == crate::antigravity::NEXT_TURN_MODEL_HINT {
-                                "此模型用于 /btw 和本轮结束后发送的消息。"
-                            } else { hint };
-                            detail.push('\n');
-                            detail.push_str(hint);
-                        }
-                        area(Hit::Info(detail),rect(x,2.,w,30.));
+                        area(Hit::Info(self.ag_model_tooltip(&live, selected)),rect(x,2.,w,30.));
                         x += w + 8.;
                     }
                     let width = ag_quota_hover::SUMMARY_WIDTH;
@@ -2690,7 +2681,7 @@ impl App {
                     return hits;
                 }
                 p.ui_label("Settings", rect(16., 8., width - 120., 28.), 14., TEXT, false);
-                let home=concat!("Codex Session Bar · v",env!("CARGO_PKG_VERSION"));
+                let home = concat!("Codex Session Bar · v", env!("CODEX_SESSION_BAR_VERSION_LABEL"));
                 let home_width=p.width(home,11.)+4.;
                 let home_left=width-20.-home_width;
                 area(Hit::ProjectHome,rect(home_left-4.,8.,home_width+8.,28.));
@@ -4445,6 +4436,7 @@ impl App {
             Hit::PushTest(channel) => { self.test_push(channel); let _ = InvalidateRect(self.popup, None, false); }
             Hit::PushEvent(event) => { self.toggle_push_event(event); let _ = InvalidateRect(self.popup, None, false); }
             Hit::PushTitle => { self.toggle_push_title(); let _ = InvalidateRect(self.popup, None, false); }
+            Hit::PushReplyToggle => { self.toggle_push_reply(); let _ = InvalidateRect(self.popup, None, false); }
             Hit::PushSave => { self.apply_push_settings(); let _ = InvalidateRect(self.popup, None, false); }
             Hit::ResetNotice(_) => {
                 if !self.testing {
@@ -4523,7 +4515,7 @@ impl App {
             }
             Hit::ProjectHome=>{
                 if !self.testing {
-                    let result=ShellExecuteW(self.popup,w!("open"),PCWSTR(wide("https://github.com/frankfoxy/codex-session-bar").as_ptr()),PCWSTR::null(),PCWSTR::null(),SW_SHOWNORMAL);
+                    let result=ShellExecuteW(self.popup,w!("open"),PCWSTR(wide("https://github.com/frankfoxy/ai-session-bar").as_ptr()),PCWSTR::null(),PCWSTR::null(),SW_SHOWNORMAL);
                     if result.0 as isize<=32 {self.preferences_note="Cannot open GitHub".into();}
                 }
             }
@@ -4699,8 +4691,13 @@ impl App {
                 return Some(Action::Refresh);
             }
             Hit::Dock => {
-                if self.active_provider(&self.snapshot())==Provider::Antigravity { self.ag_host_offset=None; }
-                else { self.settings.host_offset=None; self.settings(); }
+                let host = self.context_host();
+                if host != 0 && host != self.snapshot().host {
+                    self.satellite_offsets.remove(&host);
+                } else {
+                    self.settings.host_offset=None;
+                    self.settings();
+                }
                 self.tick();
             }
             Hit::Follow => {
@@ -5284,19 +5281,9 @@ unsafe extern "system" fn wndproc(
                     let _=ReleaseCapture();
                 } else if app.chat_scroll_drag.take().is_some() {
                     let _ = ReleaseCapture();
-                } else if let Some((window, _, _)) = app.drag.take() {
+                } else if let Some((window, _, original)) = app.drag.take() {
                     let _ = ReleaseCapture();
-                    let dock = app.bar_host(window).unwrap_or_default();
-                    if let (Some(current), Some(host)) = (host::bounds(window.0 as isize), host::bounds(dock)) {
-                        let offset = Some([
-                            ((current[0] - host[0]) as f32 / scale).round() as i32,
-                            ((current[1] - host[1]) as f32 / scale).round() as i32,
-                        ]);
-                        let live = app.snapshot();
-                        if dock == live.host {app.settings.host_offset=offset;app.settings();}
-                        else if dock == live.antigravity_desktop.hwnd {app.ag_host_offset=offset;}
-                        else if let Some(offset) = offset { app.satellite_offsets.insert(dock, offset); }
-                    }
+                    app.finish_bar_drag(window, original, scale);
                 } else {
                     let areas = app.click_areas(hwnd);
                     let mut hit = if !is_bar
@@ -5578,8 +5565,8 @@ pub fn run(paths: Paths, settings: Settings, state: State, stop: Stop) -> Result
         paths.write("lifecycle.json", &json!({"pid":std::process::id(),"time":now(),"state":"running"}));
         register()?;
         let mut app = App::new(paths.clone(), settings, state.clone(), stop.clone(), false)?;
-        app.start_push();
         let workers = Workers::start(&paths, &state, &stop, &app.catalog);
+        app.start_push(workers.actions.clone());
         let mut observers = host::start(&paths, &state, &stop);
         observers.extend(crate::antigravity::start(&state,&stop));
         observers.extend(crate::antigravity::start_desktop(&state,&stop));
@@ -6651,6 +6638,9 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         assert_eq!(preferences_hits.iter().find(|a|a.contains(460.,590.)).map(|a|&a.hit),Some(&Hit::CapacityRetryLogs));
         let home=preferences_hits.iter().find(|a|a.hit==Hit::ProjectHome).expect("Settings must link the full product name and version to GitHub");
         assert!(home.r.top<35. && home.r.left>200. && home.r.right<=560.);
+        let label = concat!("Codex Session Bar · v", env!("CODEX_SESSION_BAR_VERSION_LABEL"));
+        assert!((home.r.right - home.r.left - app.painter.width(label, 11.) - 12.).abs() < 0.01,
+            "The settings version link must reserve space for the build channel");
         let saved_capacity=app.settings.capacity_retry.clone();
         assert_eq!(saved_capacity.delay_secs,5);
         app.hit(Hit::CapacityRetryEnabled);assert!(app.settings.capacity_retry.enabled);

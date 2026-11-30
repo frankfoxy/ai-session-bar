@@ -3,8 +3,11 @@ pub(crate) mod navigation;
 pub(crate) mod metrics;
 pub(crate) mod quota;
 mod content;
+mod feishu;
 pub use content::read as read_preview;
 pub(crate) use content::read_full_reply;
+pub(crate) use feishu::{configured as feishu_sidecar_configured, install as install_feishu_sidecar,
+    probe as probe_feishu_sidecar, submit as submit_feishu_reply};
 pub use navigation::{open, set_title_icon};
 pub use navigation::start_desktop;
 
@@ -187,6 +190,13 @@ fn database_path() -> Option<PathBuf> {
     let path = PathBuf::from(env::var_os("USERPROFILE")?);
     path.is_absolute()
         .then(|| path.join(".gemini/antigravity/conversation_summaries.db"))
+}
+
+pub(crate) fn reply_directory(id: &str) -> Option<String> {
+    open_index(&database_path()?).ok()?.query_row(
+        "SELECT CASE WHEN json_valid(workspace_uris) THEN json_extract(workspace_uris, '$[0]') END
+         FROM conversation_summaries WHERE conversation_id=?1", [id], |row| row.get(0),
+    ).ok()
 }
 
 fn open_index(path: &Path) -> Result<Connection> {

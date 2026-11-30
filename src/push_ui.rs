@@ -3,14 +3,14 @@ use crate::push::{self, Channel, Event, Status};
 use std::time::Duration;
 
 const RESET_LEDGER: &str = "push-quota-reminders.json";
-const PUSH_HEIGHT: i32 = 539;
-const FIELD_Y: [i32; 4] = [91, 181, 218, 295];
-const FIELD_HELP: [&str; 4] = ["SCT…", "https://open.feishu.cn/open-apis/bot/v2/hook/…", "",
-    "https://antigravity.google.com/r/…"];
+const PUSH_HEIGHT: i32 = 715;
+const FIELD_Y: [i32; 7] = [91, 181, 218, 295, 390, 424, 458];
+const FIELD_HELP: [&str; 7] = ["SCT…", "https://open.feishu.cn/open-apis/bot/v2/hook/…", "",
+    "https://antigravity.google.com/r/…", "cli_…", "", "ou_…"];
 
 pub(super) struct Form {
     config: push::Settings,
-    fields: [HWND; 4],
+    fields: [HWND; 7],
     note: String,
     error: bool,
 }
@@ -25,6 +25,9 @@ impl Form {
     unsafe fn credentials(&self) -> push::Credentials {
         push::Credentials {
             send_key: self.input(0), webhook: self.input(1), signing_secret: self.input(2),
+            app: push::feishu_reply::Credentials {
+                app_id: self.input(4), secret: self.input(5), recipient: self.input(6),
+            },
         }
     }
 }
@@ -76,7 +79,7 @@ impl App {
         let instance = config.antigravity_instance.as_deref().map(push::antigravity_instance_url).unwrap_or_default();
         let mut form = Form {
             config,
-            fields: [HWND::default(); 4],
+            fields: [HWND::default(); 7],
             note: if stored.is_err() {
                 if zh { "当前 Windows 用户无法读取凭证，请重新填写。" }
                 else { "This Windows user cannot read the saved credentials. Enter them again." }.into()
@@ -85,9 +88,10 @@ impl App {
         };
         let values = stored.unwrap_or_default();
         let module = GetModuleHandleW(None)?;
-        for (index, value) in [values.send_key, values.webhook, values.signing_secret, instance].iter().enumerate() {
+        for (index, value) in [values.send_key, values.webhook, values.signing_secret, instance,
+            values.app.app_id, values.app.secret, values.app.recipient].iter().enumerate() {
             let text = wide(value);
-            let style = ES_AUTOHSCROLL | if index < 3 { ES_PASSWORD } else { 0 };
+            let style = ES_AUTOHSCROLL | if index < 3 || index == 5 { ES_PASSWORD } else { 0 };
             let field = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR(text.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style as u32),
                 0, 0, 1, 1, self.popup, HMENU((114 + index) as isize as *mut _), module, None);
@@ -153,24 +157,36 @@ impl App {
         };
         button(Hit::PushBack, rect(16., 10., 61., 28.), if zh {"‹ 返回"} else {"‹ Back"}, 0x303c43);
         p.label(if zh {"消息提醒"} else {"Message notifications"}, rect(91., 10., 300., 28.), 14., TEXT, false);
-        for (channel, top, subtitle) in [(Channel::Wechat, 49., "Server酱 Turbo"), (Channel::Feishu, 140., if zh {"群机器人"} else {"Group bot"})] {
+        let feishu_label = match (form.config.feishu_reply, zh) {
+            (true, true) => "应用机器人优先",
+            (true, false) => "Application bot takes priority",
+            (false, true) => "群机器人",
+            (false, false) => "Group bot",
+        };
+        for (channel, top, subtitle) in [(Channel::Wechat, 49., "Server酱 Turbo"), (Channel::Feishu, 140., feishu_label)] {
             let index = channel.index();
             p.fill(rect(16., top, width-32., if channel == Channel::Wechat {87.} else {127.}), 0x29343a, 7.);
             p.label(channel.name(zh), rect(28., top+5., 70., 30.), 13., TEXT, false);
             p.label(subtitle, rect(100., top+5., 240., 30.), 11., MUTED, false);
             p.toggle(width-63., top+12., form.config.enabled[index]);
-            button(Hit::PushTest(channel), rect(width-114., top+44., 84., 29.),
-                if zh {"发送测试"} else {"Send test"}, 0x364951);
+            let test = match (channel == Channel::Feishu && form.config.feishu_reply, zh) {
+                (true, true) => "测试私聊",
+                (true, false) => "Test DM",
+                (false, true) => "发送测试",
+                (false, false) => "Send test",
+            };
+            button(Hit::PushTest(channel), rect(width-114., top+44., 84., 29.), test, 0x364951);
             let (text, color) = status_text(self.push_service.as_ref().map_or(Status::Idle, |service| service.status(channel)), zh);
             p.label(&text, rect(28., if channel == Channel::Wechat {119.} else {244.}, 400., 18.), 10., color, false);
         }
-        button(Hit::PushSave, rect(width-111., 493., 93., 31.), if zh {"保存"} else {"Save"}, 0x325347);
+        button(Hit::PushSave, rect(width-111., 669., 93., 31.), if zh {"保存"} else {"Save"}, 0x325347);
         drop(button);
         for (channel, top) in [(Channel::Wechat, 49.), (Channel::Feishu, 140.)] {
             hits.push(Area { hit: Hit::PushToggle(channel), r: rect(width-75., top+4., 49., 32.) });
         }
         for (index, label) in ["SendKey", "Webhook", if zh {"签名密钥（可选）"} else {"Signing secret (optional)"},
-            if zh {"Antigravity 远程实例"} else {"Antigravity remote instance"}].into_iter().enumerate() {
+            if zh {"Antigravity 远程实例"} else {"Antigravity remote instance"},
+            "App ID", "App Secret", "Open ID"].into_iter().enumerate() {
             let y = FIELD_Y[index] as f32;
             p.label(label, rect(28., y, 148., 29.), 11., MUTED, false);
             p.border(rect(181., y, 257., 29.), 0x4a6169, 5.);
@@ -179,20 +195,42 @@ impl App {
         p.label(if zh {"可选 · 粘贴官方远程网页上这台电脑的链接"} else {"Optional · Paste this computer's link from Antigravity Remote Control"},
             rect(28., 329., width-56., 18.), 10., MUTED, false);
         p.line(20., 349., width-20., 349., 0x3f535b, 1.);
-        p.label(if zh {"提醒事件"} else {"Events"}, rect(24., 356., 260., 29.), 12., TEXT, false);
+        p.label(if zh {"飞书私聊通知与会话回复"} else {"Feishu DM notifications and session replies"},
+            rect(24., 355., 350., 31.), 12., TEXT, false);
+        p.toggle(width-63., 362., form.config.feishu_reply);
+        hits.push(Area { hit: Hit::PushReplyToggle, r: rect(width-75., 355., 49., 32.) });
+        use push::feishu_reply::Listening;
+        let state = self.push_service.as_ref().map_or(Listening::Disabled, |service| service.reply_status());
+        let (text, color) = match (state, zh) {
+            (Listening::Disabled, true) => ("应用机器人 · 保存后连接", MUTED),
+            (Listening::Disabled, false) => ("Application bot · Save to connect", MUTED),
+            (Listening::MissingSdk, true) => ("飞书 SDK 未安装 · 请见 README", ORANGE),
+            (Listening::MissingSdk, false) => ("Feishu SDK missing · See README", ORANGE),
+            (Listening::Starting, true) => ("正在启动接收服务…", MUTED),
+            (Listening::Starting, false) => ("Starting the listener…", MUTED),
+            (Listening::Pairing, true) => ("在机器人私聊里发 /whoami，复制 Open ID 到这里", MUTED),
+            (Listening::Pairing, false) => ("Send /whoami to the bot in a DM, then paste the Open ID here", MUTED),
+            (Listening::Configured, true) => ("私聊通知已启用 · 直接回复最近通知，或引用指定通知", GREEN),
+            (Listening::Configured, false) => ("DM is on · Reply to the latest notice or quote a specific one", GREEN),
+            (Listening::Interrupted, true) => ("接收服务未就绪 · 请检查 Node.js 和应用配置", ORANGE),
+            (Listening::Interrupted, false) => ("Listener unavailable · Check Node.js and app configuration", ORANGE),
+        };
+        p.label(text, rect(28., 488., width-48., 28.), 10., color, false);
+        p.line(20., 525., width-20., 525., 0x3f535b, 1.);
+        p.label(if zh {"提醒事件"} else {"Events"}, rect(24., 532., 260., 29.), 12., TEXT, false);
         for event in Event::ALL {
             let index = event.index();
             let x = if index % 2 == 0 { 24. } else { 287. };
-            let y = 383. + (index/2) as f32*31.;
+            let y = 559. + (index/2) as f32*31.;
             p.toggle(x, y+7., form.config.events[index]);
             p.label(event.name(zh), rect(x+46., y, 206., 30.), 11., TEXT, false);
             hits.push(Area { hit: Hit::PushEvent(event), r: rect(x, y, 239., 30.) });
         }
-        p.toggle(24., 453., form.config.include_title);
-        p.label(if zh {"推送中包含会话名称"} else {"Include the chat title"}, rect(70., 445., 380., 30.), 11., TEXT, false);
-        hits.push(Area { hit: Hit::PushTitle, r: rect(24., 445., 425., 30.) });
+        p.toggle(24., 629., form.config.include_title);
+        p.label(if zh {"推送中包含会话名称"} else {"Include the chat title"}, rect(70., 621., 380., 30.), 11., TEXT, false);
+        hits.push(Area { hit: Hit::PushTitle, r: rect(24., 621., 425., 30.) });
         if !form.note.is_empty() {
-            p.label(&form.note, rect(20., 486., width-147., 41.), 10., if form.error { ORANGE } else { GREEN }, false);
+            p.label(&form.note, rect(20., 662., width-147., 41.), 10., if form.error { ORANGE } else { GREEN }, false);
         }
         hits
     }
@@ -202,6 +240,12 @@ impl App {
         let zh = crate::locale::chinese();
         let mut config = form.config.clone();
         let credentials = form.credentials();
+        if (config.feishu_reply || !credentials.app.empty()) && !credentials.app.valid() {
+            form.note = if zh {"检查 App ID、App Secret 和 Open ID。"}
+                else {"Check the App ID, App Secret and Open ID."}.into();
+            form.error = true;
+            return;
+        }
         let remote = form.input(3);
         config.antigravity_instance = if remote.is_empty() {
             None
@@ -247,12 +291,20 @@ impl App {
         let Some(form) = &mut self.push_form else { return; };
         let credentials = form.credentials();
         let zh = crate::locale::chinese();
-        if let Err(error) = credentials.validate(channel) {
+        let app_bot = channel == Channel::Feishu && form.config.feishu_reply;
+        if app_bot && !credentials.app.ready() {
+            form.error = true;
+            form.note = if zh {"请填好 App ID、App Secret 和 Open ID。"}
+                else {"Enter the App ID, App Secret, and Open ID."}.into();
+            return;
+        }
+        if let Err(error) = if app_bot { Ok(()) } else { credentials.validate(channel) } {
             form.error = true; form.note = field_error(error, zh).into(); return;
         }
+        form.error = false;
         form.note.clear();
         if let Some(service) = &self.push_service {
-            service.test(channel, credentials, zh);
+            service.test(channel, credentials, app_bot, zh);
         } else if !self.testing {
             form.error = true;
             form.note = if zh {"消息提醒服务不可用。"} else {"The message notification service is unavailable."}.into();
@@ -271,10 +323,14 @@ impl App {
         if let Some(form) = &mut self.push_form { form.config.include_title ^= true; }
     }
 
+    pub(super) fn toggle_push_reply(&mut self) {
+        if let Some(form) = &mut self.push_form { form.config.feishu_reply ^= true; }
+    }
+
     pub(super) fn tick_push(&mut self, live: &crate::Shared) {
         let Some(service) = &self.push_service else { return; };
         let config = &self.settings.push;
-        if !config.enabled.iter().any(|&enabled| enabled) || Instant::now() < self.push_due { return; }
+        if (!config.feishu_reply && !config.enabled.iter().any(|&enabled| enabled)) || Instant::now() < self.push_due { return; }
         self.push_due = Instant::now() + Duration::from_secs(1);
         let at = now();
         let zh = crate::locale::chinese();
@@ -284,7 +340,7 @@ impl App {
             (Provider::Claude, live.claude_enabled && live.claude.available, live.claude.rows.as_slice()),
         ];
         for (provider, _, rows) in feeds.into_iter().filter(|(_, available, _)| *available) {
-            for (event, message) in self.push_watch.observe(provider, rows, at, config, zh) {
+            for (event, message) in self.push_watch.observe(provider, rows, at, config, &self.custom_tags, zh) {
                 service.submit(event, message);
             }
         }
@@ -303,8 +359,8 @@ impl App {
         }
     }
 
-    pub(super) fn start_push(&mut self) {
-        self.push_service = push::Service::start(&self.settings.push, self.stop.clone(), self.paths.clone());
+    pub(super) fn start_push(&mut self, actions: std::sync::mpsc::Sender<Action>) {
+        self.push_service = push::Service::start(&self.settings.push, self.stop.clone(), self.paths.clone(), actions);
         self.push_reset_tracker = quota_reset::Tracker::load_from(&self.paths, RESET_LEDGER);
     }
 }
@@ -321,24 +377,32 @@ pub(super) unsafe fn verify_push_panel(app: &mut App, paths: &Paths) -> Result<(
     for field in &form.fields[..3] {
         assert_ne!(SendMessageW(*field, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0, 0);
     }
+    assert_ne!(SendMessageW(form.fields[5], EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0, 0);
     let fields = form.fields;
     let entries = capture(app, Some(Popup::Preferences), 560, PUSH_HEIGHT as u32,
         &paths.runtime.join("rust-message-notifications.png"))?;
     for channel in Channel::ALL {
         assert!(entries.iter().any(|area| area.hit == Hit::PushTest(channel)));
     }
+    assert!(entries.iter().any(|area| area.hit == Hit::PushReplyToggle));
     app.hit(Hit::PushToggle(Channel::Wechat));
     app.hit(Hit::PushSave);
     assert!(!app.settings.push.enabled[Channel::Wechat.index()]);
     SetWindowTextW(fields[0], w!("SCT_fixture123"))?;
     SetWindowTextW(fields[1], w!("https://open.feishu.cn/open-apis/bot/v2/hook/fake-fixture"))?;
     SetWindowTextW(fields[3], w!("https://antigravity.google.com/r/fixture-host?p=c%2Fignore"))?;
+    SetWindowTextW(fields[4], w!("cli_0123456789abcdef"))?;
+    SetWindowTextW(fields[5], w!("fixture_app_secret"))?;
+    SetWindowTextW(fields[6], w!("ou_fixture_owner"))?;
+    app.hit(Hit::PushReplyToggle);
     app.hit(Hit::PushToggle(Channel::Feishu));
     app.hit(Hit::PushEvent(Event::Quota));
     app.hit(Hit::PushSave);
     assert_eq!(app.settings.push.enabled, [true, true]);
     assert!(app.settings.push.events[Event::Quota.index()]);
     assert_eq!(app.settings.push.credentials()?.send_key, "SCT_fixture123");
+    assert!(app.settings.push.feishu_reply);
+    assert_eq!(app.settings.push.credentials()?.app.recipient, "ou_fixture_owner");
     assert_eq!(app.settings.push.antigravity_instance.as_deref(), Some("fixture-host"));
     app.hit(Hit::PushBack);
     assert!(fields.into_iter().all(|field| !IsWindow(field).as_bool()));

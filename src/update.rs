@@ -23,8 +23,8 @@ use windows::{
     Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*},
 };
 
-const API: &str = "https://api.github.com/repos/frankfoxy/codex-session-bar/releases/latest";
-const DOWNLOADS: &str = "https://github.com/frankfoxy/codex-session-bar/releases/download/";
+const API: &str = "https://api.github.com/repos/frankfoxy/ai-session-bar/releases/latest";
+const DOWNLOADS: &str = "https://github.com/frankfoxy/ai-session-bar/releases/download/";
 const INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MAX_ZIP: u64 = 32 * 1024 * 1024;
 const INSTALLER: &str = include_str!("update/install.ps1");

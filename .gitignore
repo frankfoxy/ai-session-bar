@@ -3,6 +3,7 @@ tags.json
 repair-backups/
 bin/
 /releases/
+/feishu-sdk/
 /memory-watch/
 target/
 tmp/

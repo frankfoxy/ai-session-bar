@@ -15,9 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Action {
     CapacityRetry(crate::capacity_retry::Request),
+    FeishuReply(crate::push::feishu_reply::CodexReply),
     Navigate(String),
     Icon(String, String),
     Refresh,
@@ -314,7 +315,7 @@ impl Drop for Rpc {
         self.close();
     }
 }
-fn find_node() -> Option<PathBuf> {
+pub(crate) fn find_node() -> Option<PathBuf> {
     env::var_os("CODEX_MCP_NODE_PATH")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -563,9 +564,44 @@ impl Workers {
                     action
                 };
                 let ctx = context(&s.lock().unwrap());
+                if let Action::FeishuReply(mut job) = action {
+                    use crate::push::feishu_reply::{is_thread, Outcome};
+                    if crate::antigravity::id(&job.thread).is_some() {
+                        crate::antigravity::submit_feishu_reply(&s, &done, job);
+                        continue;
+                    }
+                    let args = json!({"threadId":job.thread,"hostId":"local","turnLimit":1,
+                        "includeOutputs":false,"maxOutputCharsPerItem":256});
+                    let result = if !job.active() {
+                        Outcome::Unavailable
+                    } else if !is_thread(&job.thread) {
+                        Outcome::BackgroundUnavailable
+                    } else {
+                        match rpc.read_tool("read_thread", args, &job.thread) {
+                            Ok(value) if value["thread"]["archived"] == true => Outcome::Unavailable,
+                            Ok(value) if validate_inactive_thread(&value, &job.thread).is_err() => Outcome::Busy,
+                            Ok(_) if job.active() => {
+                                match job.images.codex_prompt(&job.text) {
+                                    Ok(prompt) if job.active() => {
+                                        let sent = rpc.tool_once("send_message_to_thread",
+                                            json!({"threadId":job.thread,"hostId":"local","prompt":prompt}), &job.thread);
+                                        if sent.as_ref().is_ok_and(|value| value["threadId"] == job.thread) {
+                                            Outcome::Sent
+                                        } else { Outcome::Unconfirmed }
+                                    }
+                                    _ => Outcome::Unavailable,
+                                }
+                            }
+                            _ => Outcome::Unavailable,
+                        }
+                    };
+                    let _ = job.result.send(result);
+                    continue;
+                }
                 let capacity_action=matches!(action,Action::CapacityRetry(_));
                 let result = (|| -> Result<String> {
                     match action {
+                        Action::FeishuReply(_) => unreachable!(),
                         Action::CapacityRetry(ref request)=>{
                             let check=if crate::capacity_retry::eligible(&s,request){rpc.read_tool("read_thread",json!({"threadId":request.failure.thread_id,"hostId":"local","turnLimit":1,"includeOutputs":false,"maxOutputCharsPerItem":256}),&ctx)}else{Ok(Value::Null)};
                             if !crate::capacity_retry::check_native(&p,&s,request,check)? {return Ok("Capacity retry skipped".into());}
@@ -758,9 +794,12 @@ pub(crate) fn confirm_inactive_for_delete(paths:&Paths,id:&str,stop:&Stop)->Resu
     let mut rpc=Rpc::new(paths,stop.clone());let value=rpc.read_tool("read_thread",json!({"threadId":id,"hostId":"local","turnLimit":1,"includeOutputs":false,"maxOutputCharsPerItem":64}),&default_context(paths))?;
     validate_inactive_for_delete(&value,id)
 }
-fn validate_inactive_for_delete(value:&Value,id:&str)->Result<()> {
+fn validate_inactive_thread(value:&Value,id:&str)->Result<()> {
     if value.pointer("/thread/id").and_then(Value::as_str)==Some(id) && matches!(value.pointer("/thread/status/type").and_then(Value::as_str),Some("notLoaded"|"not_loaded"|"idle")) && value.get("turns").and_then(Value::as_array).is_some_and(|turns|turns.is_empty()){return Ok(())}
     validate_unloaded_terminal(&value,id)
+}
+fn validate_inactive_for_delete(value:&Value,id:&str)->Result<()> {
+    validate_inactive_thread(value, id)
 }
 fn validate_unloaded_terminal(value:&Value,id:&str)->Result<()> {
     anyhow::ensure!(value.pointer("/thread/id").and_then(Value::as_str)==Some(id),"Codex did not confirm the session identity");

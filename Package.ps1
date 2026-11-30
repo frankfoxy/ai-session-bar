@@ -17,13 +17,18 @@ $env:TMPDIR = $releaseRoot
 $manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Cargo.toml'))
 $version = [regex]::Match($manifest, '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
 if (-not $version) { throw 'Package version is unavailable' }
-if (-not $SkipBuild) { & (Join-Path $PSScriptRoot 'Build.ps1') -Check -NoInstall }
+if (-not $SkipBuild) { & (Join-Path $PSScriptRoot 'Build.ps1') -Check -NoInstall -Published }
 $executable = if ($Executable) { (Resolve-Path -LiteralPath $Executable).Path } else { Join-Path $tmpRoot 'session-bar-rust-build/target/release/codex-session-bar.exe' }
 if (-not (Test-Path -LiteralPath $executable)) { throw 'Build the release executable first' }
 $versionOutput = Join-Path $releaseRoot 'version.txt'
 $process = Start-Process -FilePath $executable -ArgumentList '--version' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $versionOutput -RedirectStandardError (Join-Path $releaseRoot 'version.err.txt')
 if ($process.ExitCode -ne 0 -or ([IO.File]::ReadAllText($versionOutput)).Trim() -ne ('Codex Session Bar ' + $version)) {
     throw 'Executable version does not match Cargo.toml'
+}
+$channelOutput = Join-Path $releaseRoot 'build-channel.txt'
+$process = Start-Process -FilePath $executable -ArgumentList '--build-channel' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $channelOutput -RedirectStandardError (Join-Path $releaseRoot 'build-channel.err.txt')
+if ($process.ExitCode -ne 0 -or ([IO.File]::ReadAllText($channelOutput)).Trim() -ne 'published') {
+    throw 'A published build is required. Run Package.ps1 without -SkipBuild.'
 }
 $baseName = 'codex-session-bar-' + $version + '-windows-x64'
 $package = Join-Path $releaseRoot $baseName

@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use crate::host::{cached_document_route, focus, CachedElements};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -11,7 +12,7 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Com::*, Threading::*},
-        UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
@@ -103,10 +104,76 @@ fn conversation_url(value: &str, id: &str) -> bool {
     conversation_id(value) == Some(id)
 }
 
-fn conversation_id(value: &str) -> Option<&str> {
+fn desktop_route(value: &str) -> Option<&str> {
     let (host, path) = value.strip_prefix("https://127.0.0.1:")?.split_once('/')?;
     host.parse::<u16>().ok()?;
-    path.split(['?', '#']).next()?.strip_prefix("c/").filter(|id| super::valid_id(id))
+    path.split(['?', '#']).next()
+}
+
+fn conversation_id(value: &str) -> Option<&str> {
+    desktop_route(value)?.strip_prefix("c/").filter(|id| super::valid_id(id))
+}
+
+fn desktop_titlebar_slot(width: i32, mut controls: Vec<[i32; 4]>, caption: Option<[i32; 4]>) -> [i32; 4] {
+    controls.push(caption.unwrap_or([(width - 140).max(0), 0, width, 30]));
+    let [left, _, right, _] = crate::host::titlebar_slot(width, &controls);
+    [left, 1, right, 36]
+}
+
+unsafe fn desktop_titlebar(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    host: [i32; 4],
+    dpi: u32,
+) -> Result<Option<[i32; 4]>> {
+    let scale = dpi.max(96) as f64 / 96.;
+    let relative = |r: RECT| {
+        [r.left - host[0], r.top - host[1], r.right - host[0], r.bottom - host[1]]
+            .map(|coordinate| (f64::from(coordinate) / scale).round() as i32)
+    };
+    let shell = elements(ui, root, UIA_DocumentControlTypeId)?.filter_map(|doc| {
+        if doc.CurrentIsOffscreen().ok()?.as_bool() { return None; }
+        let route = current_route(&doc).ok()?.to_string();
+        desktop_route(&route)?;
+        let r = doc.CurrentBoundingRectangle().ok()?;
+        let coverage = i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0));
+        Some((doc, coverage, conversation_id(&route).is_some()))
+    }).max_by_key(|(_, coverage, known_conversation)| (*coverage, *known_conversation));
+    let Some((shell, _, _)) = shell else { return Ok(None); };
+    let width = relative(RECT { left: host[0], top: host[1], right: host[2], bottom: host[3] })[2];
+    let caption_class = VARIANT::from("WinCaptionButtonContainer");
+    let caption = ui.CreatePropertyCondition(UIA_ClassNamePropertyId, &caption_class)
+        .and_then(|condition| root.FindFirst(TreeScope_Descendants, &condition)).ok()
+        .and_then(|element| element.CurrentBoundingRectangle().ok()).map(relative)
+        .filter(|r| r[0] >= width / 2 && r[0] < r[2] && r[2] <= width && r[3] > 2 && r[1] < 34);
+    let condition = ui.CreateTrueCondition()?;
+    let mut children = vec![(shell, 0)];
+    let mut controls = Vec::new();
+    let title_roles = [UIA_ButtonControlTypeId, UIA_HyperlinkControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId];
+    // Embedded sites are separate UIA documents and can report content at y=0.
+    for _ in 0..160 {
+        let Some((element, depth)) = children.pop() else { break; };
+        let (Ok(rect), Ok(kind)) = (element.CurrentBoundingRectangle(), element.CurrentControlType())
+            else { continue; };
+        let r = relative(rect);
+        if r[3] <= 0 || r[1] >= 34 || (depth > 0 && kind == UIA_DocumentControlTypeId) {
+            continue;
+        }
+        if title_roles.contains(&kind)
+            && r[2] > r[0] && r[3] <= 34
+            && element.CurrentIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())
+        {
+            controls.push(r);
+        }
+        if depth < 22 {
+            if let Ok(items) = element.FindAll(TreeScope_Children, &condition) {
+                children.extend((0..items.Length()?.min(160)).rev()
+                    .filter_map(|i| items.GetElement(i).ok().map(|item| (item, depth + 1))));
+            }
+        }
+    }
+    Ok(Some(desktop_titlebar_slot(width, controls, caption)))
 }
 
 const MODEL_PICKER_PREFIX: &str = "Select model, current:";
@@ -215,7 +282,7 @@ pub fn start_desktop(state: &crate::State, stop: &crate::Stop) -> Option<thread:
             let mut windows_due = Instant::now();
             let mut foreground_due = Instant::now();
             let mut background_due = Instant::now();
-            let mut slot_due=Instant::now();
+            let mut slots = HashMap::new();
             let mut model_due=Instant::now();
             let picker = model_picker_query(&ui).ok();
             let documents = CachedElements::new(&ui, &[UIA_DocumentControlTypeId],
@@ -239,8 +306,7 @@ pub fn start_desktop(state: &crate::State, stop: &crate::Stop) -> Option<thread:
                     }
                     let refresh_background = now >= background_due;
                     if refresh_background { background_due = now + Duration::from_secs(20); }
-                    let refresh_slot = now >= slot_due;
-                    if refresh_slot { slot_due = now + Duration::from_secs(15); }
+                    slots.retain(|window, _| handles.iter().any(|hwnd| hwnd.0 as isize == *window));
                     let refresh_model = refresh_foreground && now >= model_due;
                     if refresh_model { model_due = now + Duration::from_secs(4); }
                     for &hwnd in &handles {
@@ -250,7 +316,12 @@ pub fn start_desktop(state: &crate::State, stop: &crate::Stop) -> Option<thread:
                         let mut desktop = super::Desktop { hwnd: handle, slot: previous.and_then(|entry| entry.slot), ..Default::default() };
                         if crate::host::shown(handle) {
                             let foreground = hwnd == foreground_window;
-                            if let Some(cached) = previous.filter(|_| {
+                            let frame = crate::host::bounds(handle);
+                            let dpi = GetDpiForWindow(hwnd);
+                            let geometry = frame.map(|r| (r[2] - r[0], r[3] - r[1], dpi));
+                            let refresh_slot = geometry.is_some_and(|g| slots.get(&handle)
+                                .is_none_or(|&(before, until)| before != g || now >= until));
+                            if let Some(cached) = previous.filter(|_| !refresh_slot && {
                                 if foreground { !refresh_foreground } else { !refresh_background }
                             }) {
                                 if foreground {
@@ -290,16 +361,20 @@ pub fn start_desktop(state: &crate::State, stop: &crate::Stop) -> Option<thread:
                                     }
                                 }
                             }
-                            if refresh_slot || previous.is_none() || (foreground && foreground_changed && desktop.slot.is_none()) {
-                                if let Ok(Some(slot)) = crate::host::titlebar(&ui,handle) {
-                                    desktop.slot = Some(slot);
-                                }
+                            if refresh_slot {
+                                let geometry = geometry.unwrap();
+                                let changed = slots.insert(handle, (geometry, now + Duration::from_secs(15)))
+                                    .is_none_or(|(before, _)| before != geometry);
+                                let slot = root.as_ref().ok().zip(frame)
+                                    .and_then(|(root, frame)| desktop_titlebar(&ui, root, frame, dpi).ok().flatten());
+                                if slot.is_some() || changed { desktop.slot = slot; }
                             }
                         }
                         observed.push(desktop);
                     }
                 } else {
                     handles.clear();
+                    slots.clear();
                     windows_due = Instant::now();
                 }
                 previous_foreground = foreground_window;
@@ -687,6 +762,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn titlebar_keeps_the_app_menus_and_caption_buttons_outside_the_slot() {
+        let menus = vec![[19, 3, 104, 27], [105, 3, 193, 27], [194, 3, 242, 27], [243, 3, 311, 27]];
+        let caption = Some([1488, 1, 1625, 30]);
+        assert_eq!(desktop_titlebar_slot(1633, menus, caption), [319, 1, 1480, 36]);
+        assert_eq!(desktop_route("https://127.0.0.1:9253/?pane=chats"), Some(""));
+        assert_eq!(desktop_route("https://jlcpcb.com/pcb-impedance-calculator"), None);
+    }
+
+    #[test]
     fn model_is_read_from_the_composer_picker() {
         assert_eq!(model_from_picker("Select model, current: Orchestrator (Neon)"), Some(("Orchestrator (Neon)", None)));
         assert_eq!(model_from_picker("Select model, current: Gemini Flash"), Some(("Gemini Flash", None)));
@@ -782,7 +866,8 @@ mod tests {
         while Instant::now() < deadline {
             observed = state.lock().unwrap().antigravity_windows.iter()
                 .find(|window| window.hwnd == expected.0).cloned();
-            if observed.as_ref().is_some_and(|window| window.conversation.as_ref() == Some(&expected.1)) {
+            if observed.as_ref().is_some_and(|window| window.conversation.as_ref() == Some(&expected.1)
+                && window.slot.is_some()) {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -792,7 +877,9 @@ mod tests {
         let observed = observed.context("Observer did not publish the Antigravity window")?;
         ensure!(observed.conversation.as_ref() == Some(&expected.1) && !observed.label.is_empty(),
             "Observer did not follow the visible conversation: {}", observed.observer_error);
-        println!("Verified live Antigravity tracking via {}", observed.route_source.unwrap_or("unknown"));
+        let slot = observed.slot.context("Observer did not measure the Antigravity title bar")?;
+        println!("Verified live Antigravity tracking via {} with title bar slot {slot:?}",
+            observed.route_source.unwrap_or("unknown"));
         Ok(())
     }
 

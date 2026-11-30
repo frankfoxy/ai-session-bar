@@ -71,14 +71,20 @@ fn bound(history: &Connection, id: &str) -> i64 {
         .max(0)
 }
 
-fn latest_prompt(history: &Connection, source: &str, limit: i64) -> Result<(Option<UserRevision>, String)> {
-    let mut query = history.prepare(
-        "SELECT item_id,turn_id,rollout_ordinal,updated_at_ordinal,
-            CASE WHEN length(CAST(item_json AS BLOB))<=4194304 THEN item_json END
-         FROM thread_items WHERE thread_id=? AND item_type='userMessage' AND rollout_ordinal<?
-         ORDER BY rollout_ordinal DESC LIMIT 16",
-    )?;
-    let mut rows = query.query(params![source, limit])?;
+fn latest_prompt(history: &Connection, source: &str, limit: i64, turn: Option<&str>) -> Result<(Option<UserRevision>, String)> {
+    const COLUMNS: &str = "SELECT item_id,turn_id,rollout_ordinal,updated_at_ordinal,
+        CASE WHEN length(CAST(item_json AS BLOB))<=4194304 THEN item_json END
+        FROM thread_items WHERE thread_id=?1 AND item_type='userMessage' AND rollout_ordinal<?2";
+    let mut query = if turn.is_some() {
+        history.prepare(&format!("{COLUMNS} AND turn_id=?3 ORDER BY rollout_ordinal DESC LIMIT 16"))?
+    } else {
+        history.prepare(&format!("{COLUMNS} ORDER BY rollout_ordinal DESC LIMIT 16"))?
+    };
+    let mut rows = if let Some(turn) = turn {
+        query.query(params![source, limit, turn])?
+    } else {
+        query.query(params![source, limit])?
+    };
     while let Some(row) = rows.next()? {
         let json: Option<String> = row.get(4)?;
         let raw = json.as_deref().and_then(crate::body::history_item_text);
@@ -92,26 +98,32 @@ fn latest_prompt(history: &Connection, source: &str, limit: i64) -> Result<(Opti
     Ok((None, String::new()))
 }
 
+fn history_source(state: &Connection, history: &Connection, id: &str) -> Result<String> {
+    let path = state.query_row(
+        "SELECT rollout_path FROM threads WHERE id=? AND agent_path IS NULL",
+        [id], |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    if let Some(alias) = path.as_deref().and_then(|path| crate::prompts::alias(id, path)) {
+        let projected = history.query_row(
+            "SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id=?",
+            [&alias], |row| row.get::<_, i64>(0),
+        ).optional().ok().flatten().is_some();
+        let users = history.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=? AND item_type='userMessage' LIMIT 1)",
+            [&alias], |row| row.get::<_, bool>(0),
+        )?;
+        if projected || users {
+            return Ok(alias);
+        }
+    }
+    Ok(id.to_owned())
+}
+
 impl Reader {
     pub fn read(&mut self, state: &Connection, history: &Connection, id: &str) -> Result<Preview> {
-        let path = state
-            .query_row(
-                "SELECT rollout_path FROM threads WHERE id=? AND agent_path IS NULL",
-                [id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        let mut source = id.to_string();
-        if let Some(alias) = path.as_deref().and_then(|p| crate::prompts::alias(id, p)) {
-            let projected=history.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id=?",[&alias],|r|r.get::<_,i64>(0)).optional().ok().flatten().is_some();
-            let users=history.query_row("SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=? AND item_type='userMessage' LIMIT 1)",[&alias],|r|r.get::<_,bool>(0))?;
-            if projected || users {
-                source = alias;
-            }
-        }
+        let source = history_source(state, history, id)?;
         let limit = bound(history, &source);
-        let (user, prompt) = latest_prompt(history, &source, limit)?;
+        let (user, prompt) = latest_prompt(history, &source, limit, None)?;
         self.prompt = prompt;
         let mut agents = Vec::new();
         if let Some((_, turn, ordinal, _)) = &user {
@@ -304,12 +316,7 @@ impl ChatReader {
             return if self.codex.full_reply { crate::claude::read_full_reply(conversation) }
                 else { crate::claude::read_preview(conversation) };
         }
-        if self.databases.is_none() {
-            self.databases = Some((
-                open(paths, "state_5.sqlite")?,
-                open(paths, "thread_history_1.sqlite")?,
-            ));
-        }
+        self.open_codex(paths)?;
         let (state, history) = self.databases.as_ref().unwrap();
         let mut reply = self.codex.read(state, history, id)?;
         if reply == Preview::Empty {
@@ -323,6 +330,59 @@ impl ChatReader {
         }
         Ok((self.codex.prompt.clone(), reply))
     }
+
+    pub(crate) fn completed_exchange(
+        &mut self, paths: &Paths, id: &str, started: Option<f64>, completed: Option<f64>,
+    ) -> Result<Option<(String, Preview)>> {
+        self.open_codex(paths)?;
+        let (state, history) = self.databases.as_ref().unwrap();
+        completed_codex_exchange(state, history, id, started, completed, self.codex.full_reply)
+    }
+
+    fn open_codex(&mut self, paths: &Paths) -> Result<()> {
+        if self.databases.is_none() {
+            self.databases = Some((
+                open(paths, "state_5.sqlite")?,
+                open(paths, "thread_history_1.sqlite")?,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn completed_codex_exchange(
+    state: &Connection, history: &Connection, id: &str, started: Option<f64>, completed: Option<f64>, full: bool,
+) -> Result<Option<(String, Preview)>> {
+    if started.is_none() && completed.is_none() {
+        return Ok(None);
+    }
+    let source = history_source(state, history, id)?;
+    let turn = history.query_row(
+        "SELECT turn_id FROM thread_turns WHERE thread_id=?1 AND status='completed'
+         AND (?2 IS NULL OR abs(started_at-?2)<0.001) AND (?3 IS NULL OR abs(completed_at-?3)<0.001)
+         ORDER BY rollout_ordinal DESC LIMIT 1",
+        params![source, started, completed], |row| row.get::<_, String>(0),
+    ).optional()?;
+    let Some(turn) = turn else { return Ok(None); };
+    let limit = bound(history, &source);
+    let max_chars = if full { -1 } else { (LIMIT + 1) as i64 };
+    let text = history.query_row(
+        "SELECT CASE WHEN ?4<0 THEN json_extract(item_json,'$.text')
+                     ELSE substr(json_extract(item_json,'$.text'),1,?4) END
+         FROM thread_items WHERE thread_id=?1 AND turn_id=?2 AND rollout_ordinal<?3
+         AND item_type='agentMessage' AND CASE WHEN length(CAST(item_json AS BLOB))<=4194304
+           AND json_valid(item_json) THEN json_extract(item_json,'$.phase') IN ('final','final_answer')
+           AND trim(json_extract(item_json,'$.text'))<>'' ELSE 0 END
+         ORDER BY rollout_ordinal DESC LIMIT 1",
+        params![source, turn, limit, max_chars], |row| row.get::<_, String>(0),
+    ).optional()?;
+    let Some(text) = text else { return Ok(None); };
+    let reply = format_visible_reply(&text, full);
+    if reply.is_empty() {
+        return Ok(None);
+    }
+    let (_, prompt) = latest_prompt(history, &source, limit, Some(&turn))?;
+    Ok(Some((prompt, Preview::Text(reply))))
 }
 
 pub struct Service {
@@ -506,6 +566,21 @@ mod tests {
             params![source, turn, id, kind, ordinal, ordinal, item.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn completion_notification_reads_the_exact_final_even_without_a_user_item() {
+        let (state, history) = (Connection::open_in_memory().unwrap(), Connection::open_in_memory().unwrap());
+        schema(&state, &history);
+        history.execute_batch("CREATE TABLE thread_turns(thread_id,turn_id,status,started_at,completed_at,rollout_ordinal);").unwrap();
+        history.execute("INSERT INTO thread_turns VALUES (?,'old','completed',10,20,1), (?,'current','completed',21,30,3)", params![ROOT,ROOT]).unwrap();
+        insert(&history, ROOT, "old", "final", "agentMessage", 2, "final_answer", "previous answer");
+        insert(&history, ROOT, "current", "progress", "agentMessage", 4, "commentary", "work in progress");
+        assert_eq!(completed_codex_exchange(&state, &history, ROOT, Some(21.), Some(30.), true).unwrap(), None);
+        insert(&history, ROOT, "current", "final", "agentMessage", 5, "final_answer", "current answer");
+        assert_eq!(completed_codex_exchange(&state, &history, ROOT, Some(21.), Some(30.), true).unwrap(),
+            Some((String::new(), Preview::Text("current answer".into()))));
+        assert_eq!(completed_codex_exchange(&state, &history, ROOT, Some(21.), Some(40.), true).unwrap(), None);
     }
 
     #[test]

@@ -264,6 +264,7 @@ struct Session {
     effort: String,
     last_activity_at: f64,
     last_turn_edge_at: f64,
+    latest_user_frame_at: Option<f64>,
     error_at: Option<f64>,
     created_at: f64,
     completed_turns: Option<u64>,
@@ -374,11 +375,19 @@ fn sessions(stores: &[PathBuf]) -> HashMap<String, Session> {
         .collect()
 }
 
-pub(crate) fn mobile_session_id(native: &str) -> Option<String> {
+fn unique_session_file(native: &str) -> Option<PathBuf> {
     let roots = stores();
     let mut paths = session_files(&roots).filter(|(id, _)| id == native);
     let (_, path) = paths.next()?;
-    if paths.next().is_some() { return None; }
+    paths.next().is_none().then_some(path)
+}
+
+pub(crate) fn reply_directory(native: &str) -> Option<String> {
+    Some(read_session(native, &unique_session_file(native)?)?.cwd)
+}
+
+pub(crate) fn mobile_session_id(native: &str) -> Option<String> {
+    let path = unique_session_file(native)?;
     let session: MobileSession = read_session_file(&path)?;
     (session.session_id == native).then_some(())?;
     session.mobile_session_id().map(str::to_owned)
@@ -460,10 +469,29 @@ fn transcript_tail(path: &Path, limit: u64) -> Result<(Vec<u8>, bool)> {
 }
 
 impl Session {
+    fn has_pending_turn(&self) -> bool {
+        self.latest_user_frame_at.is_some_and(|at| at > self.last_turn_edge_at)
+    }
+
+    fn completion_at(&self) -> Option<f64> {
+        (self.completed_turns.unwrap_or(0) > 0 && self.last_turn_edge_at > 0.
+            && !self.has_pending_turn()).then_some(self.last_turn_edge_at / 1000.)
+    }
+
+    fn failure_at(&self) -> Option<f64> {
+        self.error_at.filter(|at| *at > 0. && *at + 1000. >= self.last_turn_edge_at)
+    }
+
     fn parent_cli<'a>(&self, records: &'a HashMap<String, Session>) -> Option<&'a str> {
         self.forked_from_session_id.as_ref().and_then(|id| records.get(id))
             .map(|record| record.cli_session_id.as_str()).filter(|id| uuid(id))
     }
+}
+
+pub(crate) fn completion_is_current(key: &str, turns: u64, at: f64) -> bool {
+    id(key).and_then(|native| read_session(native, &unique_session_file(native)?))
+        .is_some_and(|session| !session.is_archived && session.completed_turns == Some(turns)
+            && session.completion_at() == Some(at) && session.failure_at().is_none())
 }
 
 fn message(event: &Value) -> Option<(bool, String)> {
@@ -611,11 +639,12 @@ fn rows(
             let desktop = desktops
                 .iter()
                 .find(|desktop| desktop.conversation.as_deref() == Some(&key));
-            let failure = record.error_at.filter(|at| *at > 0. && *at + 1000. >= record.last_turn_edge_at);
+            let failure = record.failure_at();
             let state = match desktop {
                 Some(d) if d.waiting => "Waiting",
                 Some(d) if d.running => "Busy",
                 _ if failure.is_some() => "Failed",
+                _ if record.has_pending_turn() => "Unknown",
                 _ if record.completed_turns.unwrap_or(0) > 0 => "Done",
                 _ => "Unknown",
             };
@@ -634,6 +663,7 @@ fn rows(
                 desktop.hwnd == foreground && desktop.conversation.as_deref() == Some(&key));
             let is_unread = unread_result(previous.get(key.as_str()).copied(),
                 previous_turns.get(&record.session_id).copied(), record.completed_turns, viewed);
+            let completion = record.completion_at().filter(|_| state == "Done");
             Row {
                 id: key,
                 label: if record.title.trim().is_empty() {
@@ -642,6 +672,7 @@ fn rows(
                     record.title.clone()
                 },
                 state: state.into(),
+                claude_completed_turns: record.completed_turns,
                 is_unread: Some(is_unread),
                 disk_bytes,
                 prompt,
@@ -664,8 +695,8 @@ fn rows(
                     .filter(|_| record.created_at > 0.)
                     .map(|t| (t - record.created_at / 1000.).max(0.)),
                 activity: Activity {
-                    last_at: failure.filter(|_| state == "Failed").map(|at| at / 1000.).or(last_at),
-                    last_kind: if state == "Done" {
+                    last_at: failure.filter(|_| state == "Failed").map(|at| at / 1000.).or(completion).or(last_at),
+                    last_kind: if completion.is_some() {
                         "completed".into()
                     } else {
                         "response".into()
@@ -1104,6 +1135,9 @@ pub fn start(state: &State, stop: &Stop) -> Option<thread::JoinHandle<()>> {
                             || a.disk_bytes != b.disk_bytes
                             || a.tags != b.tags
                             || a.is_unread != b.is_unread
+                            || a.claude_completed_turns != b.claude_completed_turns
+                            || a.activity.last_at != b.activity.last_at
+                            || a.activity.last_kind != b.activity.last_kind
                     });
                 if rows_changed
                     || desktops != last.desktops
@@ -1391,6 +1425,36 @@ mod tests {
         assert_eq!(disabled.mobile_session_id(), None);
         let local = decode(serde_json::json!({"bridgeSessionIds":["local_ignored"]}));
         assert_eq!(local.mobile_session_id(), None);
+    }
+
+    #[test]
+    fn an_old_completed_turn_does_not_make_a_new_prompt_done() {
+        let mut records = HashMap::from([("local_fixture".into(), Session {
+            session_id: "local_fixture".into(),
+            completed_turns: Some(19),
+            latest_user_frame_at: Some(110_000.),
+            last_turn_edge_at: 100_000.,
+            last_activity_at: 120_000.,
+            ..Default::default()
+        })]);
+        let project_paths = HashMap::new();
+        let mut prompts = ListPrompts::default();
+        let mut read = |records: &HashMap<String, Session>| {
+            rows(records, &project_paths, &[], &[], &HashMap::new(), 0, &mut prompts, false)
+        };
+        let running = read(&records);
+        assert_eq!(running[0].state, "Unknown");
+        assert_eq!(running[0].activity.last_kind, "response");
+        assert_eq!(running[0].claude_completed_turns, Some(19));
+
+        let record = records.get_mut("local_fixture").unwrap();
+        record.completed_turns = Some(20);
+        record.last_turn_edge_at = 125_000.;
+        record.last_activity_at = 130_000.;
+        let completed = read(&records);
+        assert_eq!(completed[0].state, "Done");
+        assert_eq!(completed[0].activity.last_at, Some(125.));
+        assert_eq!(completed[0].activity.last_kind, "completed");
     }
 
     #[test]

@@ -301,12 +301,23 @@ pub struct Shared {
 }
 pub type State = Arc<Mutex<Shared>>;
 pub type Stop = Arc<AtomicBool>;
+const DEV_BUILD: bool = !cfg!(session_bar_published);
 
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|s| s == "--version" || s == "-V") {
-        println!("Codex Session Bar {}", env!("CARGO_PKG_VERSION"));
+        println!("Codex Session Bar {}", env!("CODEX_SESSION_BAR_VERSION_LABEL"));
         return Ok(());
+    }
+    if args.iter().any(|s| s == "--build-channel") {
+        println!("{}", if DEV_BUILD { "dev" } else { "published" });
+        return Ok(());
+    }
+    if args.iter().any(|s| s == "--install-antigravity-feishu-sidecar") {
+        return antigravity::install_feishu_sidecar();
+    }
+    if args.iter().any(|s| s == "--probe-antigravity-feishu-sidecar") {
+        return antigravity::probe_feishu_sidecar();
     }
     let paths = Paths::discover()?;
     if let Some(index)=args.iter().position(|s|s=="--clean-commit") {

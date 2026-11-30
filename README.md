@@ -1,12 +1,14 @@
-# Codex Session Bar
+# AI Session Bar
 
 **在 Windows 上统一查看和切换 Codex、Antigravity 和 Claude Desktop 的本地会话。**
 
 每个桌面窗口都有自己的悬浮条。看一眼就知道当前会话在运行、已完成，还是需要你回答。点击会话名称，打开可以跨应用搜索和切换的会话列表。
 
-**[源码版本 v0.8.0](https://github.com/frankfoxy/codex-session-bar/tree/v0.8.0)** · [已发布的 Windows 安装包](https://github.com/frankfoxy/codex-session-bar/releases/latest) · [v0.8.0 变更说明](CHANGELOG.md)
+**[源码版本 v0.8.1](https://github.com/frankfoxy/ai-session-bar/tree/v0.8.1)** · [已发布的 Windows 安装包](https://github.com/frankfoxy/ai-session-bar/releases/latest) · [v0.8.1 变更说明](CHANGELOG.md)
 
 ![Codex、Antigravity 和 Claude Desktop 的悬浮条示例](assets/images/preview-multi-provider-bars.png)
+
+从 0.8.0 或更早版本升级时，请从发布页手动下载一次。旧版更新器会校验原仓库的下载地址，0.8.1 起使用新仓库检查更新。
 
 ## 主要功能
 
@@ -20,7 +22,7 @@
 
 | 功能 | 能做什么 |
 | --- | --- |
-| **消息提醒** | 在「设置 → 扩展 → 消息提醒」配置飞书群自定义机器人或微信 Server酱 Turbo，接收等待输入、失败、完成和额度重置提醒。飞书卡片优先显示会话标题和来源，可附上最近提问、格式化回复与可用的会话链接。 |
+| **消息提醒** | 在「设置 → 扩展 → 消息提醒」配置飞书应用机器人、群自定义机器人或微信 Server酱 Turbo，接收等待输入、失败、完成和额度重置提醒。飞书卡片先显示会话标题，下方用标签展示应用、来源电脑和会话标签，并附上可用的提问、回复与会话链接。 |
 | **Codex Session Manager** | 筛选普通、归档、异常和孤立会话，查看磁盘占用、使用时长和记录构成，并批量分析、归档、修复或删除。 |
 | **清理与无损压缩** | 分析可回收空间，清理会话记录中的生成文件差异和可选的命令输入输出，支持按大小阈值批量压缩及解压。 |
 | **容量不足自动继续** | 经启用后，在符合条件的模型容量不足失败发生时，按设定延迟在原 Codex 会话中追加继续消息，并保留操作记录。 |
@@ -42,9 +44,26 @@
 
 [消息提醒设置](assets/images/preview-message-notifications.png) · [会话图标选择器](assets/images/preview-icons.png) · [更多界面截图](assets/images)
 
+## 从飞书回复桌面会话
+
+配对飞书应用机器人后，所有已开启的飞书通知都会发到应用机器人的**私聊**。可在飞书私聊中回复对应的 Codex 或 Antigravity 会话。直接发送消息会按选中的通知或最近一条会话通知确定目标。Claude Desktop 通知卡片提供跳转入口。
+
+1. 在[飞书开发者后台](https://open.feishu.cn/app)创建企业自建应用，添加「机器人」能力，申请「以应用的身份发消息」`im:message:send_as_bot` 和「获取用户发给机器人的单聊消息」`im:message.p2p_msg:readonly`。将应用可用范围设为需要使用的人。 [飞书配置指南](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/quick-start)
+2. 在 Session Bar 安装目录（和 `Launch.cmd` 同一层）装一次飞书官方 Node SDK。此命令需要 Node.js 和 npm。 [官方 Node SDK](https://github.com/larksuite/node-sdk)
+
+   ```powershell
+   npm.cmd install --prefix .\feishu-sdk --ignore-scripts --no-save --no-package-lock --no-audit --no-fund @larksuiteoapi/node-sdk@1.77.0
+   ```
+
+3. 在「设置 → 扩展 → 消息提醒」开启「飞书私聊通知与会话回复」，填入开发者后台的 **App ID** 和 **App Secret**，先留空 Open ID 并保存。
+4. 回到飞书应用的「事件与回调 → 事件配置」，选择「使用长连接接收事件」并添加「接收消息」`im.message.receive_v1`。要启用卡片上的「回复」，在「回调配置」中也选择长连接并订阅「卡片回传交互」`card.action.trigger`。要显示应用图标，为租户令牌添加 `im:resource` 权限。创建版本并发布，飞书验证长连接时保持 Session Bar 运行。 [飞书长连接指南](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
+5. 在飞书里打开这只**应用机器人**的私聊，发 `/whoami`。把机器人返回的 `ou_…` 填入 Open ID 并保存，再按需勾选「任务完成」等通知。私聊配置就绪后，「测试私聊」会把测试消息发给配对的账号。
+6. 手机点卡片里的「回复」会选中该会话，十分钟内在机器人私聊里直接发送下一条文字、图片或图文。也可以长按会话通知，使用飞书的引用回复。图片转发需要为应用开通租户令牌的「读取单聊和群组消息」`im:message:readonly` 权限。每条支持最多 4 张图片，单张上限 10 MB，合计上限 24 MB。 [飞书消息资源接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message-resource/get)
+7. Session Bar 在后台按 ID 投递。Antigravity 桌面回复支持文字、图片和图文混发，图片作为原会话的附件显示。首次使用或升级 Sidecar 时，运行 `codex-session-bar.exe --install-antigravity-feishu-sidecar`，并保持 Antigravity 打开。Codex 接收本地文件引用，并在回复中展示图片。参考图片文件在约 24 小时后清理。电脑和 Session Bar 需在线。成功投递后静默处理，失败或投递未确认时机器人会提示。应用机器人按设置的 Open ID 校验来信。
+
 ## 快速开始
 
-1. 在 Windows 10/11 x64 上，从 [GitHub Releases](https://github.com/frankfoxy/codex-session-bar/releases) 下载 Windows x64 压缩包，解压后运行 `Launch.cmd`。这里提供已上传的安装包，源码标签对应的版本见 [GitHub Tags](https://github.com/frankfoxy/codex-session-bar/tags)。
+1. 在 Windows 10/11 x64 上，从 [GitHub Releases](https://github.com/frankfoxy/ai-session-bar/releases) 下载 Windows x64 压缩包，解压后运行 `Launch.cmd`。这里提供已上传的安装包，源码标签对应的版本见 [GitHub Tags](https://github.com/frankfoxy/ai-session-bar/tags)。
 2. 打开任意已安装的受支持桌面应用。点击悬浮条的会话名称打开列表，或在设置中配置快捷键。Antigravity 与 Claude Desktop 集成可在扩展中分别开关，未安装时设置会显示检测状态。
 3. 在会话列表右上角进入 Session Manager。Codex 关闭后，仍可独立浏览和分析本地 Codex 会话。部分修改操作要求可靠识别会话状态，删除前需要手动确认。
 

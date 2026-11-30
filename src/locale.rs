@@ -71,7 +71,7 @@ pub fn translate(text:&str,zh:bool)->Cow<'_,str>{
         "Chat tags"=>"会话标签","Project / group · synced, read-only"=>"项目 / 分组 · 同步，只读",
         "Create your first custom tag below"=>"在下方创建自定义标签","Add or select a tag…"=>"添加或选择标签…",
         "Changes are saved locally"=>"修改保存在本机","Saved locally"=>"已保存到本机","Saved"=>"已保存",
-        "Change chat icon"=>"更改会话图标","Drag session bar"=>"拖动会话条",
+        "Change chat icon"=>"更改会话图标","Drag session bar · click to re-dock in Antigravity"=>"拖动会话条 · 在 Antigravity 中点击贴回标题栏",
         "Hide to tray · restore from the tray icon or recent-chats shortcut"=>"隐藏到托盘 · 点击托盘图标或使用会话列表快捷键恢复",
         "Settings · list size, shortcut and extensions"=>"设置 · 列表大小、快捷键与扩展功能",
         "Show fewer rows"=>"减少显示行数","Show more rows"=>"增加显示行数",

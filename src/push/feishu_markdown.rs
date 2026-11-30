@@ -42,44 +42,69 @@ fn text_chars(text: &str) -> impl Iterator<Item = char> + '_ {
 }
 
 pub(super) fn excerpt(raw: &str, budget: usize, image_label: &str) -> String {
-    render(raw, budget, LINK_BUDGET, image_label)
+    render(raw, budget, LINK_BUDGET, image_label, |_, _| false)
 }
 
-pub(super) fn full_reply(raw: &str, image_label: &str) -> String {
-    render(raw, usize::MAX, usize::MAX, image_label)
+pub(super) fn full_reply(raw: &str, image_label: &str, attach_image: impl FnMut(&str, &str) -> bool) -> String {
+    render(raw, usize::MAX, usize::MAX, image_label, attach_image)
 }
 
-fn render(raw: &str, mut budget: usize, mut destination_budget: usize, image_label: &str) -> String {
+fn render(raw: &str, mut budget: usize, mut destination_budget: usize, image_label: &str, mut attach_image: impl FnMut(&str, &str) -> bool) -> String {
     let raw = raw.replace("\r\n", "\n");
-    let mut source = raw.trim_matches(['\r', '\n']);
+    let original = raw.trim_matches(['\r', '\n']);
+    let mut source = original;
     let mut output = String::new();
     let mut code_fence: Option<&str> = None;
+    let mut inline_ticks = 0;
     while !source.is_empty() && budget > 0 {
-        if output.is_empty() || output.ends_with('\n') {
+        let previous = &original[..original.len() - source.len()];
+        if inline_ticks == 0 && (previous.is_empty() || previous.ends_with('\n')) {
             let line = source.trim_start_matches([' ', '\t']);
             let marker = line.as_bytes().first().copied().filter(|ch| matches!(ch, b'`' | b'~'));
             let count = marker.map_or(0, |ch| line.bytes().take_while(|byte| *byte == ch).count());
-            if count >= 3 && count <= budget {
+            let end = source.len() - line.len() + count;
+            if count >= 3 && end <= budget {
                 let fence = &line[..count];
-                match code_fence {
-                    None => code_fence = Some(fence),
+                let recognized = match code_fence {
+                    None => { code_fence = Some(fence); true }
                     Some(open) if fence.starts_with(open)
                         && line[count..].lines().next().is_none_or(|tail| tail.trim().is_empty()) =>
                     {
                         code_fence = None;
+                        true
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if recognized {
+                    output.push_str(&source[..end]);
+                    source = &source[end..];
+                    budget -= end;
+                    continue;
                 }
             }
         }
-        if code_fence.is_none() {
+        let escaped = || previous.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 != 0;
+        if code_fence.is_none() && source.starts_with('`') && !escaped() {
+            let ticks = source.bytes().take_while(|&byte| byte == b'`').count();
+            if ticks > budget { break; }
+            inline_ticks = if inline_ticks == 0 { ticks } else if inline_ticks == ticks { 0 } else { inline_ticks };
+            output.push_str(&source[..ticks]);
+            source = &source[ticks..];
+            budget -= ticks;
+            continue;
+        }
+        if code_fence.is_none() && inline_ticks == 0 && !escaped() {
             if let Some((label, target, rest, image)) = link(source) {
                 let label = if image && label.is_empty() { image_label } else { label };
                 let length = label.chars().count().max(1);
                 if length > budget { break; }
                 budget -= length;
                 let embed = image && image_key(target);
-                if (embed || web_destination(target)) && target.len() <= LINK_BUDGET && target.len() <= destination_budget {
+                let web = web_destination(target);
+                if image && !embed && !web && target.len() <= LINK_BUDGET && attach_image(target, label) {
+                    // The caller adds the uploaded image as a card component.
+                    if !output.ends_with([' ', '\n']) && !rest.starts_with('\n') { output.push(' '); }
+                } else if (embed || web) && target.len() <= LINK_BUDGET && target.len() <= destination_budget {
                     destination_budget -= target.len();
                     if embed { output.push('!'); }
                     output.push('[');

@@ -172,6 +172,8 @@ pub struct Row {
     pub previous_tps: Option<f64>,
     #[serde(default)]
     pub started_at: Option<f64>,
+    #[serde(skip)]
+    pub claude_completed_turns: Option<u64>,
     #[serde(default)]
     pub total_seconds: Option<f64>,
 }

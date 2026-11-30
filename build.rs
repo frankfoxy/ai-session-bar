@@ -16,6 +16,21 @@ fn icon_resource(ico:&[u8])->Vec<u8>{
     resource(&mut res,14,1,&group);res
 }
 fn main() {
+    println!("cargo:rerun-if-env-changed=CODEX_SESSION_BAR_PUBLISHED_BUILD");
+    println!("cargo:rerun-if-env-changed=CODEX_SESSION_BAR_DEV_BUILD_NUMBER");
+    println!("cargo:rustc-check-cfg=cfg(session_bar_published)");
+    let mut version = env::var("CARGO_PKG_VERSION").expect("Cargo package version");
+    if env::var("CODEX_SESSION_BAR_PUBLISHED_BUILD").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=session_bar_published");
+    } else {
+        version.push_str(" dev");
+        if let Some(number) = env::var("CODEX_SESSION_BAR_DEV_BUILD_NUMBER")
+            .ok().and_then(|value| value.parse::<u64>().ok()).filter(|&number| number > 0)
+        {
+            version.push_str(&format!(" {number}"));
+        }
+    }
+    println!("cargo:rustc-env=CODEX_SESSION_BAR_VERSION_LABEL={version}");
     println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/session-bar.ico");
