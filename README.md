@@ -56,12 +56,16 @@
 
 在「设置 → 扩展 → 消息提醒」选择等待输入、失败、完成或额度重置等事件。飞书卡片以会话标题开头，用应用图标、机器名和标签区分来源，并分区显示本轮提问与回复。也支持飞书群自定义机器人和微信 Server酱 Turbo 通知。
 
-配对飞书应用机器人后，可以引用通知或点卡片上的「回复」选中原会话。Antigravity 支持文字和原生图片附件，Codex 支持文字和本地图片引用，Claude Desktop 卡片提供可用的会话跳转链接。
+下面是手机飞书实际收到的一条 Antigravity 通知（截取卡片正文）。提问和回答分开显示，底部可以打开原会话，也可以点「回复」继续这段对话。
 
-![消息提醒扩展设置](assets/images/preview-message-notifications.png)
+![手机飞书收到的 Antigravity 通知，含本轮提问、回答、打开会话和回复按钮](assets/images/feishu-notification-received.png)
+
+配对飞书应用机器人后，也可以长按通知，引用回复到原会话。Antigravity 支持文字和原生图片附件，Codex 支持文字和本地图片引用，Claude Desktop 卡片提供可用的会话跳转链接。
 
 <details>
 <summary>展开飞书应用机器人的配置步骤</summary>
+
+![Session Bar 的消息提醒扩展设置](assets/images/preview-message-notifications.png)
 
 1. 在[飞书开发者后台](https://open.feishu.cn/app)创建企业自建应用，添加「机器人」能力，申请「以应用的身份发消息」`im:message:send_as_bot` 和「获取用户发给机器人的单聊消息」`im:message.p2p_msg:readonly`。将应用可用范围设为需要使用的人。 [飞书配置指南](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/quick-start)
 2. 在 Session Bar 安装目录（和 `Launch.cmd` 同一层）装一次飞书官方 Node SDK。此命令需要 Node.js 和 npm。 [官方 Node SDK](https://github.com/larksuite/node-sdk)
@@ -112,4 +116,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -Check
 
 [变更日志](CHANGELOG.md) · [开发与故障排查](DEVELOPMENT.md) · [参与贡献](CONTRIBUTING.md) · [打包与发布](RELEASING.md) · [更多界面截图](assets/images)
 
-截图使用示例会话与数据。Emoji 数据来自 Unicode。[许可说明](UNICODE-LICENSE.txt)
+飞书通知截图来自实际测试，其余界面截图使用示例数据。Emoji 数据来自 Unicode。[许可说明](UNICODE-LICENSE.txt)
