@@ -1,67 +1,67 @@
 # AI Session Bar
 
-**在 Windows 上统一查看和切换 Codex、Antigravity 和 Claude Desktop 的本地会话。**
+在 Windows 上，用一个会话列表查找和切换 **Codex、Antigravity 和 Claude Desktop（Code）** 的本地对话。每个应用窗口的标题栏都有自己的悬浮条，可以直接看到当前会话、活动状态和剩余额度。
 
-每个桌面窗口都有自己的悬浮条。看一眼就知道哪个会话正在运行、哪个需要你回答。点会话名称打开列表，用项目、分组和自定义标签（Tag）缩小范围，再按标题、拼音或正文找到要接着处理的对话。
+**[下载 Windows x64 版](https://github.com/frankfoxy/ai-session-bar/releases/latest)** · [v0.8.1 更新说明](CHANGELOG.md) · [源码](https://github.com/frankfoxy/ai-session-bar/tree/v0.8.1)
 
-**[源码版本 v0.8.1](https://github.com/frankfoxy/ai-session-bar/tree/v0.8.1)** · [已发布的 Windows 安装包](https://github.com/frankfoxy/ai-session-bar/releases/latest) · [v0.8.1 变更说明](CHANGELOG.md)
+## 功能亮点
 
-![Codex、Antigravity 和 Claude Desktop 的悬浮条示例](assets/images/preview-multi-provider-bars.png)
+- **跨三端找会话**。一个搜索框查三端标题，支持中文、拼音和首字母。记得提问或回复里的原话时，还可以搜 Codex 和 Antigravity 的消息正文。
+- **给会话换图标**。给相似标题加上不同的 Emoji，在悬浮条和列表中一眼认出常用会话。
+- **用 Tag 组织工作**。按应用、项目、分组和彩色自定义标签缩小范围，多个标签可组合筛选。
+- **看进度和额度**。区分运行中、等待输入、失败和刚完成的会话，查看最近活动、模型、Token 速率和额度重置时间。
+- **从手机接着聊**。飞书卡片带上会话标题、本轮提问和回复，可把手机消息送回对应的 Codex 或 Antigravity 会话。
+- **管理本地会话**。找出占用磁盘最多的 Codex 会话，批量分析、归档、清理或压缩。
 
-从 0.8.0 或更早版本升级时，请从发布页手动下载一次。旧版更新器会校验原仓库的下载地址，0.8.1 起使用新仓库检查更新。
+![Codex、Antigravity 和 Claude Desktop 各自的标题栏悬浮条](assets/images/preview-multi-provider-bars.png)
 
-## 用标签找到会话
+## 跨三端搜索与跳转
 
-例如，要找回某个项目上次排查时序问题的对话，可以先点项目标签，再选自己加的「排查」标签。列表只保留**同时带有这两个标签**的会话。在会话搜索框输入「时序」，还能继续缩小范围。
+点悬浮条上的会话名称打开列表。默认显示当前应用的会话，再点一次已选中的来源图标即可查看全部来源。输入标题关键词或拼音首字母，点中结果就能跳到对应应用的原会话。
 
-| 想做什么 | 在会话列表里怎么操作 |
-| --- | --- |
-| 找到同一项目或分组的会话 | 直接点会话行里的标签，或点列表左上角的标签图标，从侧栏的「项目」「分组」「自定义标签」中选择。标签名称支持拼音搜索。 |
-| 按自己的工作方式分类 | 点会话行的 `+`，选已有标签，或输入名称、选颜色创建新标签。同一会话可以有多个自定义标签，项目和分组标签由应用提供，在这里为只读。 |
-| 组合或取消筛选 | 连点多个标签取交集，再点已选标签可取消该项。清空会话搜索文字会保留已选标签，方便换关键词继续找。 |
-| 跨应用查找 | 列表默认按打开它的应用筛选。在标签侧栏点来源图标可切换应用，再点已选来源可查看全部来源，并继续按标签筛选。 |
+如果只记得一条报错或回复中的一句话，打开搜索框旁的**正文搜索**，输入其中一段文字。结果会显示命中的消息片段并高亮关键词。
 
-![会话列表的标签筛选侧栏](assets/images/preview-tags.png)
+| 可搜索的内容 | Codex | Antigravity | Claude Desktop（Code） |
+| --- | --- | --- | --- |
+| 会话标题、拼音、首字母 | ✓ | ✓ | ✓ |
+| 历史提问与回复正文 | ✓ | ✓（已建索引的消息） | 暂未支持 |
 
-## 主要功能
+![正文搜索结果中的消息片段与关键词高亮](assets/images/preview-body-search.png)
 
-- **三端会话切换**。从 Codex Desktop、Antigravity 或 Claude Desktop（Code）打开列表，默认只显示当前应用的会话。可通过来源图标切换到其他应用，点击会话后跳转到对应的桌面窗口。
-- **实时状态与模型**。悬浮条和列表标记运行、等待输入、等待审批、停止、失败和新完成。悬停可查看最近活动与时间。支持的会话显示模型简称、推理强度、累计 Token，以及「实时速率 / 上一轮速率」。
-- **搜索标题与正文**。记得名称时可直接输入中文、拼音或拼音首字母。只记得对话里的某句话时，可在支持正文索引的会话中打开正文搜索，查看高亮的命中内容。
-- **列表排序与子 Agent**。列表可按最近使用、磁盘占用或总时长排序。打开列表期间，后台状态更新会保留当前行的位置。点父会话右侧的展开按钮，可在它下方查看所属子 Agent。
-- **会话预览与快捷操作**。悬停查看最新提问和回复，支持 Markdown 预览。可固定常用会话、选择 Emoji、右键复制带来源前缀的会话 ID，或在应用支持时复制会话链接。
-- **额度与重置公告**。在各自悬浮条查看可用的 5 小时和周额度，以及临近重置的倒计时。Antigravity 可悬停查看各模型的额度。公开重置跟踪默认使用 NextReset，Codex 和 Antigravity 各自显示公告，点击历史记录可查看详情。
+## 给会话添加图标
 
-## 扩展功能
+点悬浮条或列表中会话名前的图标，打开 Emoji 选择器。例如，用 🐞 标记故障排查，用 📐 标记设计评审。可以搜索或按分类挑选，也可以让程序根据标题推荐、随机选择，或移除已有图标。
 
-| 功能 | 能做什么 |
-| --- | --- |
-| **消息提醒** | 在「设置 → 扩展 → 消息提醒」配置飞书应用机器人、群自定义机器人或微信 Server酱 Turbo，接收等待输入、失败、完成和额度重置提醒。飞书卡片先显示会话标题，下方用标签展示应用、来源电脑和会话标签，并附上可用的提问、回复与会话链接。 |
-| **Codex Session Manager** | 筛选普通、归档、异常和孤立会话，查看磁盘占用、使用时长和记录构成，并批量分析、归档、修复或删除。 |
-| **清理与无损压缩** | 分析可回收空间，清理会话记录中的生成文件差异和可选的命令输入输出，支持按大小阈值批量压缩及解压。 |
-| **容量不足自动继续** | 经启用后，在符合条件的模型容量不足失败发生时，按设定延迟在原 Codex 会话中追加继续消息，并保留操作记录。 |
-| **Codex Git 内存防护** | 监测由 Codex 启动的只读 Git 查询，按设置告警或清理异常进程，可在防护日志中查看处理记录。 |
-| **桌面集成与更新** | 支持快捷键、开机启动、紧凑列表、列宽和刷新设置，以及通过 GitHub Releases 检查更新。 |
+![会话图标选择器，可搜索 Emoji 或按分类挑选](assets/images/preview-icons.png)
 
-## 界面截图
+## 按项目和 Tag 筛选
 
-**会话列表、项目标签与最近提问**
+点击会话行里的标签即可筛选，也可以从左上角的标签图标打开侧栏，按名称或拼音找标签。项目和分组标签由应用提供。点会话行里的 `+`，可以创建彩色自定义标签，也可以把已有标签加到多个会话上。
 
-![按项目和标签组织的详细会话列表](assets/images/readme-session-list-project-tags.png)
+例如，先点某个**项目**，再点自定义标签**排查**，列表只显示两者都匹配的会话。此时仍可搜索「时序」继续缩小范围。再次点击某个标签就能取消它，清空搜索文字则保留已选标签。
 
-**公开重置历史与选中公告详情**
+![项目、分组和自定义标签筛选侧栏](assets/images/preview-tags.png)
 
-![可滚动的重置动态列表和选中公告](assets/images/preview-reset-details.png)
+## 看会话进度、最近消息和额度
 
-**Session Manager 磁盘分析与批量操作**
+- **跟踪进度**。悬停可看最近活动和时间，区分正在处理、等待输入或审批、停止和完成。列表打开期间，后台更新状态时会保持行的位置。
+- **预览与切换**。悬停会话行可预览最新提问与 Markdown 回复。展开父会话右侧的箭头可查看子 Agent，也可固定常用会话、切换紧凑视图，或右键复制会话 ID 和可用的深链接。
+- **用量与重置**。按应用可用数据展示模型、Token 总量、「实时 / 上轮」速率、5 小时和周额度。Antigravity 可悬停查看各模型额度。Codex 和 Antigravity 的公开重置公告默认来自 NextReset，点击历史记录可读详情。
 
-![Codex Session Manager](assets/images/preview-session-manager.png)
+![会话列表中的图标、项目、最近提问和运行状态](assets/images/readme-session-list-project-tags.png)
 
-[消息提醒设置](assets/images/preview-message-notifications.png) · [会话图标选择器](assets/images/preview-icons.png) · [更多界面截图](assets/images)
+[查看额度重置公告示例](assets/images/preview-reset-details.png)
 
-## 从飞书回复桌面会话
+## 飞书通知与手机回复
 
-配对飞书应用机器人后，所有已开启的飞书通知都会发到应用机器人的**私聊**。可在飞书私聊中回复对应的 Codex 或 Antigravity 会话。直接发送消息会按选中的通知或最近一条会话通知确定目标。Claude Desktop 通知卡片提供跳转入口。
+在「设置 → 扩展 → 消息提醒」选择等待输入、失败、完成或额度重置等事件。飞书卡片以会话标题开头，用应用图标、机器名和标签区分来源，并分区显示本轮提问与回复。也支持飞书群自定义机器人和微信 Server酱 Turbo 通知。
+
+配对飞书应用机器人后，可以引用通知或点卡片上的「回复」选中原会话。Antigravity 支持文字和原生图片附件，Codex 支持文字和本地图片引用，Claude Desktop 卡片提供可用的会话跳转链接。
+
+![消息提醒扩展设置](assets/images/preview-message-notifications.png)
+
+<details>
+<summary>展开飞书应用机器人的配置步骤</summary>
 
 1. 在[飞书开发者后台](https://open.feishu.cn/app)创建企业自建应用，添加「机器人」能力，申请「以应用的身份发消息」`im:message:send_as_bot` 和「获取用户发给机器人的单聊消息」`im:message.p2p_msg:readonly`。将应用可用范围设为需要使用的人。 [飞书配置指南](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/quick-start)
 2. 在 Session Bar 安装目录（和 `Launch.cmd` 同一层）装一次飞书官方 Node SDK。此命令需要 Node.js 和 npm。 [官方 Node SDK](https://github.com/larksuite/node-sdk)
@@ -76,20 +76,40 @@
 6. 手机点卡片里的「回复」会选中该会话，十分钟内在机器人私聊里直接发送下一条文字、图片或图文。也可以长按会话通知，使用飞书的引用回复。图片转发需要为应用开通租户令牌的「读取单聊和群组消息」`im:message:readonly` 权限。每条支持最多 4 张图片，单张上限 10 MB，合计上限 24 MB。 [飞书消息资源接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message-resource/get)
 7. Session Bar 在后台按 ID 投递。Antigravity 桌面回复支持文字、图片和图文混发，图片作为原会话的附件显示。首次使用或升级 Sidecar 时，运行 `codex-session-bar.exe --install-antigravity-feishu-sidecar`，并保持 Antigravity 打开。Codex 接收本地文件引用，并在回复中展示图片。参考图片文件在约 24 小时后清理。电脑和 Session Bar 需在线。成功投递后静默处理，失败或投递未确认时机器人会提示。应用机器人按设置的 Open ID 校验来信。
 
-## 快速开始
+</details>
 
-1. 在 Windows 10/11 x64 上，从 [GitHub Releases](https://github.com/frankfoxy/ai-session-bar/releases) 下载 Windows x64 压缩包，解压后运行 `Launch.cmd`。这里提供已上传的安装包，源码标签对应的版本见 [GitHub Tags](https://github.com/frankfoxy/ai-session-bar/tags)。
-2. 打开任意已安装的受支持桌面应用。点击悬浮条的会话名称打开列表，或在设置中配置快捷键。Antigravity 与 Claude Desktop 集成可在扩展中分别开关，未安装时设置会显示检测状态。
-3. 在会话列表右上角进入 Session Manager。Codex 关闭后，仍可独立浏览和分析本地 Codex 会话。部分修改操作要求可靠识别会话状态，删除前需要手动确认。
+## Codex 会话管理与扩展
 
-安装包无需 Rust、Python 或 Qt。Codex 的实时状态与桌面控制需要可用的 App Tools 和 Node.js 运行时，通常可使用 Codex 随附的运行时。模型、Token 速率、额度和链接按各应用可提供的数据展示。
+从会话列表右上角打开 Session Manager，按磁盘占用或时长排序，筛选普通、归档、异常或孤立会话。选中一批会话即可分析、归档、修复或删除。Codex 关闭后也可独立浏览本地记录。
 
-从源码构建需要 Rust MSVC 和 Visual Studio C++ Build Tools。请在版本对应的源码目录中运行以下命令。
+![Session Manager 中的磁盘占用、记录构成和批量操作](assets/images/preview-session-manager.png)
+
+| 扩展 | 用途 |
+| --- | --- |
+| 清理与无损压缩 | 分析可回收空间，清理生成文件的差异和可选的命令输入输出，或按大小阈值批量压缩、解压会话。 |
+| 容量不足自动继续 | 遇到符合条件的模型容量不足错误时，按设定延迟向原 Codex 会话发送继续消息。 |
+| Codex Git 内存防护 | 监测由 Codex 启动的只读 Git 查询，按设置告警或清理异常进程，可查看处理日志。 |
+| 桌面设置 | 配置快捷键、开机启动、列宽和刷新频率，在设置里检查 GitHub 更新。 |
+
+## 安装与升级
+
+1. 在 Windows 10/11 x64 上下载发布页的 ZIP，解压到固定目录，运行 `Launch.cmd`。[下载 Windows x64 版](https://github.com/frankfoxy/ai-session-bar/releases/latest)
+2. 打开任一受支持的桌面应用即可使用悬浮条。Antigravity 和 Claude Desktop 可在扩展设置中分别开启，未安装时会显示检测状态。
+3. 从 0.8.0 或更早版本升级，请先退出旧版，将新包解压到原安装目录。0.8.1 起，设置中的「检查更新」会使用新仓库。
+
+发布包可以直接运行。Codex 的实时状态与桌面控制依赖 App Tools 和 Node.js，通常可使用 Codex 随附的运行时。
+
+<details>
+<summary>从源码构建</summary>
+
+安装 Rust MSVC 工具链和 Visual Studio C++ Build Tools 后，在仓库根目录运行以下命令。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -Check
 ```
 
-[变更日志](CHANGELOG.md) · [开发与故障排查](DEVELOPMENT.md) · [参与贡献](CONTRIBUTING.md) · [打包与发布](RELEASING.md)
+</details>
 
-截图使用示例会话与数据。Emoji 数据来自 [Unicode](https://unicode.org/Public/emoji/latest/)，许可见 [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)。
+[变更日志](CHANGELOG.md) · [开发与故障排查](DEVELOPMENT.md) · [参与贡献](CONTRIBUTING.md) · [打包与发布](RELEASING.md) · [更多界面截图](assets/images)
+
+截图使用示例会话与数据。Emoji 数据来自 Unicode。[许可说明](UNICODE-LICENSE.txt)
