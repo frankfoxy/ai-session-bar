@@ -1,5 +1,5 @@
 //! Background, bounded-memory cache of visible chat text; queries remain opt-in.
-use crate::{Paths, Stop};
+use crate::{Paths, Stop, search::{body_pinyin_range, body_pinyin_term}};
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
@@ -20,6 +20,12 @@ use std::{
 const BATCH: u64 = 8 * 1024 * 1024;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub text: String,
+    pub rowid: i64,
+}
+
 #[derive(Clone, Default)]
 pub struct Status {
     pub generation: u64,
@@ -31,7 +37,7 @@ pub struct Status {
     pub bytes_read: u64,
     pub skipped: usize,
     pub hits: HashSet<String>,
-    pub previews: HashMap<String, String>,
+    pub previews: HashMap<String, Preview>,
     pub error: String,
 }
 impl Status {
@@ -110,6 +116,7 @@ impl Service {
                     let index = index.as_mut().unwrap();
                     // Return warm-index matches immediately while incremental
                     // source checks continue in the same cancellable worker.
+                    let changes_before_refresh = index.db.total_changes();
                     if !request.query.trim().is_empty() {
                         (state.hits,state.previews)=index.query(&request.query,request.exact,&request.ids,&control)?;
                         state.query_ready=true;publish(&output,&state,&control);
@@ -158,7 +165,7 @@ impl Service {
                         publish(&output, &state, &control);
                     }
                     // An empty query prewarms the cache without matching every message.
-                    if !request.query.trim().is_empty() {
+                    if state.query_ready && index.db.total_changes() != changes_before_refresh {
                         (state.hits,state.previews)=index.query(&request.query,request.exact,&request.ids,&control)?;
                         state.query_ready=true;
                     }
@@ -342,13 +349,69 @@ impl History {
     }
 }
 impl Index {
-    fn query(&self,query:&str,exact:bool,allowed:&HashSet<String>,control:&Control)->Result<(HashSet<String>,HashMap<String,String>)> {
+    fn query(
+        &self,
+        query: &str,
+        exact: bool,
+        allowed: &HashSet<String>,
+        control: &Control,
+    ) -> Result<(HashSet<String>, HashMap<String, Preview>)> {
+        let folded = query.trim().to_lowercase();
+        let terms: Vec<_> = folded.split_whitespace().collect();
+        if exact || !terms.iter().any(|term| body_pinyin_term(term)) {
+            return self.literal_query(query, exact, allowed, control);
+        }
+
+        let mut matches = Vec::new();
+        let mut candidates = allowed.clone();
+        for term in &terms {
+            let (hits, previews) = self.literal_query(term, true, &candidates, control)?;
+            if !body_pinyin_term(term) {
+                candidates.retain(|id| hits.contains(id));
+            }
+            matches.push(previews);
+        }
+        let mut pending: HashMap<_, _> = candidates.iter().filter_map(|id| {
+            let missing = terms.iter().enumerate().filter_map(|(i, term)| {
+                (body_pinyin_term(term) && !matches[i].contains_key(id)).then_some(i)
+            }).collect::<Vec<_>>();
+            (!missing.is_empty()).then_some((id.as_str(), missing))
+        }).collect();
+        if !pending.is_empty() {
+            // Search cached visible messages in the background. No changes to
+            // the stored index are needed to search existing conversations.
+            let mut stmt = self.db.prepare("SELECT chat,original,rowid FROM messages ORDER BY rowid DESC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                control.check()?;
+                let id: &str = row.get_ref(0)?.as_str()?;
+                let Some(missing) = pending.get_mut(id) else { continue };
+                let original: &str = row.get_ref(1)?.as_str()?;
+                let rowid = row.get(2)?;
+                missing.retain(|&i| {
+                    let Some((start, _)) = body_pinyin_range(original, terms[i]) else { return true };
+                    matches[i].insert(id.to_owned(), Preview {text: preview_at(original, start), rowid});
+                    false
+                });
+                if missing.is_empty() {
+                    pending.remove(id);
+                    if pending.is_empty() { break }
+                }
+            }
+        }
+        candidates.retain(|id| matches.iter().all(|hits| hits.contains_key(id)));
+        let mut previews = matches.into_iter().next().unwrap_or_default();
+        previews.retain(|id, _| candidates.contains(id));
+        Ok((candidates, previews))
+    }
+
+    fn literal_query(&self,query:&str,exact:bool,allowed:&HashSet<String>,control:&Control)->Result<(HashSet<String>,HashMap<String,Preview>)> {
         let folded=query.trim().to_lowercase();let terms:Vec<&str>=if exact{vec![folded.as_str()]}else{folded.split_whitespace().collect()};
         if terms.len()!=1 {let mut hits=self.search(query,exact,control)?;hits.retain(|id|allowed.contains(id));let previews=self.previews(query,exact,&hits,control)?;return Ok((hits,previews))}
         let term=terms[0];if term.is_empty(){return Ok((HashSet::new(),HashMap::new()))}
         let literal=term.chars().count()<3||term.contains(['%','_']);let sql=if literal{"SELECT chat,original,max(rowid) FROM messages WHERE instr(body,?)>0 GROUP BY chat"}else{"SELECT chat,original,max(rowid) FROM messages WHERE body LIKE ? GROUP BY chat"};
         let pattern=if literal{term.to_string()}else{format!("%{term}%")};let mut stmt=self.db.prepare(sql)?;let mut rows=stmt.query([pattern])?;let mut hits=HashSet::new();let mut previews=HashMap::new();
-        while let Some(row)=rows.next()? {control.check()?;let id:String=row.get(0)?;if allowed.contains(&id){let text:String=row.get(1)?;previews.insert(id.clone(),preview(&text,term));hits.insert(id);}}
+        while let Some(row)=rows.next()? {control.check()?;let id:String=row.get(0)?;if allowed.contains(&id){let text:String=row.get(1)?;previews.insert(id.clone(),Preview{text:preview(&text,term),rowid:row.get(2)?});hits.insert(id);}}
         Ok((hits,previews))
     }
     fn open(path: &Path) -> Result<Self> {
@@ -690,7 +753,7 @@ impl Index {
         exact: bool,
         hits: &HashSet<String>,
         control: &Control,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, Preview>> {
         let mut previews = HashMap::new();
         let query = query.trim().to_lowercase();
         let term = if exact {
@@ -721,7 +784,7 @@ impl Index {
             let id: String = row.get(0)?;
             if hits.contains(&id) {
                 let text: String = row.get(1)?;
-                previews.insert(id, preview(&text, term));
+                previews.insert(id, Preview {text:preview(&text, term),rowid:row.get(2)?});
             }
         }
         Ok(previews)
@@ -803,11 +866,14 @@ pub fn match_ranges(text: &str, query: &str, exact: bool) -> Vec<(usize, usize)>
     }
     merged
 }
-fn preview(text: &str, term: &str) -> String {
+pub(crate) fn preview(text: &str, term: &str) -> String {
     let hit = match_ranges(text, term, true)
         .first()
         .map(|r| r.0)
         .unwrap_or(0);
+    preview_at(text, hit)
+}
+fn preview_at(text: &str, hit: usize) -> String {
     let start = text[..hit].chars().count().saturating_sub(22);
     let excerpt: String = text.chars().skip(start).take(150).collect();
     let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -821,6 +887,19 @@ fn preview(text: &str, term: &str) -> String {
             ""
         }
     )
+}
+
+pub fn preview_ranges(text: &str, query: &str, exact: bool) -> Vec<(usize, usize)> {
+    let mut ranges = match_ranges(text, query, exact);
+    if !exact {
+        let query = query.to_lowercase();
+        for term in query.split_whitespace() {
+            if let Some(range) = body_pinyin_range(text, term) {
+                ranges.push(range);
+            }
+        }
+    }
+    ranges
 }
 fn candidate(prefix: &[u8]) -> Option<bool> {
     let prefix: String = String::from_utf8_lossy(prefix)
@@ -1005,7 +1084,7 @@ mod tests {
             .unwrap();
         let hits = index.search("camera", false, &control).unwrap();
         assert_eq!(
-            index.previews("camera", false, &hits, &control).unwrap()["chat"],
+            index.previews("camera", false, &hits, &control).unwrap()["chat"].text,
             "Camera 相机"
         );
     }
@@ -1068,8 +1147,29 @@ mod tests {
     fn unified_query_matches_existing_search_for_unicode_and_literal_wildcards(){
         let mut f=Fixture::new("unified-query");fs::write(&f.file,line("user","Camera 相机检测 100% Ready")).unwrap();f.update();
         let ctl=Control{generation:&f.generation,expected:1,stop:&f.stop};let allowed=HashSet::from(["chat".to_string()]);
-        for q in ["camera","相机","相机检测","100%","CAMERA 相机"] {let mut expected=f.index.search(q,false,&ctl).unwrap();expected.retain(|id|allowed.contains(id));let (actual,previews)=f.index.query(q,false,&allowed,&ctl).unwrap();assert_eq!(actual,expected,"query {q}");assert!(actual.contains("chat"),"missing {q}");assert!(!previews["chat"].is_empty());}
+        for q in ["camera","相机","相机检测","100%","CAMERA 相机"] {let mut expected=f.index.search(q,false,&ctl).unwrap();expected.retain(|id|allowed.contains(id));let (actual,previews)=f.index.query(q,false,&allowed,&ctl).unwrap();assert_eq!(actual,expected,"query {q}");assert!(actual.contains("chat"),"missing {q}");assert!(!previews["chat"].text.is_empty());}
         let plan:String=f.index.db.query_row("EXPLAIN QUERY PLAN SELECT chat FROM messages WHERE body LIKE '%camera%'",[],|r|r.get(3)).unwrap();assert!(plan.contains("VIRTUAL TABLE INDEX"),"{plan}");
+    }
+    #[test]
+    fn body_pinyin_finds_and_highlights_original_messages() {
+        let mut fixture = Fixture::new("pinyin");
+        let text = format!("{}📷 两处视觉差异已确认，重庆现场已复核", "前文".repeat(100));
+        fs::write(&fixture.file, line("assistant", &text) + &line("user", "复核 USB。")).unwrap();
+        fixture.update();
+        // Reopen a populated cache, as on upgrade from literal body search.
+        let index = Index::open(&fixture.file.with_file_name("index.sqlite")).unwrap();
+        let control = Control { generation: &fixture.generation, expected: 1, stop: &fixture.stop };
+        let allowed = HashSet::from(["chat".to_string()]);
+        for (query, original) in [("chayi", "差异"), ("CHAYI USB", "差异"), ("chongqing", "重庆"), ("差异", "差异")] {
+            let (hits, previews) = index.query(query, false, &allowed, &control).unwrap();
+            assert_eq!(hits, allowed, "{query}");
+            let snippet = &previews["chat"].text;
+            assert!(snippet.starts_with('…'), "{query}");
+            assert!(preview_ranges(snippet, query, false).iter().any(|&(start, end)| &snippet[start..end] == original), "{query}");
+        }
+        for (query, exact) in [("chayi", true), ("ayi", false), ("chayi absent", false)] {
+            assert!(index.query(query, exact, &allowed, &control).unwrap().0.is_empty(), "{query}");
+        }
     }
     #[test]
     fn compressed_session_is_searchable_cached_and_reindexed_after_change() {
@@ -1235,7 +1335,7 @@ mod tests {
         let cold = wait(latest);
         assert!(cold.error.is_empty(), "{}", cold.error);
         assert!(cold.hits.contains("chat"));
-        assert!(cold.previews["chat"].contains("Memory"));
+        assert!(cold.previews["chat"].text.contains("Memory"));
         assert_eq!(cold.bytes_read, 0);
         let warm = wait(service.submit("相机", false, ["chat".to_string()].into_iter()));
         assert!(warm.hits.contains("chat"));

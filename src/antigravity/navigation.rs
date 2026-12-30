@@ -105,8 +105,13 @@ fn conversation_url(value: &str, id: &str) -> bool {
 }
 
 fn desktop_route(value: &str) -> Option<&str> {
-    let (host, path) = value.strip_prefix("https://127.0.0.1:")?.split_once('/')?;
-    host.parse::<u16>().ok()?;
+    // Desktop 2.40 uses HTTP on loopback. Older releases use HTTPS.
+    let local = value.strip_prefix("https://127.0.0.1:")
+        .or_else(|| value.strip_prefix("http://127.0.0.1:"))?;
+    let (port, path) = local.split_once('/')?;
+    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+        return None;
+    }
     path.split(['?', '#']).next()
 }
 
@@ -114,7 +119,11 @@ fn conversation_id(value: &str) -> Option<&str> {
     desktop_route(value)?.strip_prefix("c/").filter(|id| super::valid_id(id))
 }
 
-fn desktop_titlebar_slot(width: i32, mut controls: Vec<[i32; 4]>, caption: Option<[i32; 4]>) -> [i32; 4] {
+pub(crate) fn desktop_titlebar_slot(width: i32, mut controls: Vec<[i32; 4]>, caption: Option<[i32; 4]>) -> [i32; 4] {
+    if controls.is_empty() {
+        // Reserve space for the menus until the accessibility tree is ready.
+        controls.push([0, 0, 320.min(width / 3), 36]);
+    }
     controls.push(caption.unwrap_or([(width - 140).max(0), 0, width, 30]));
     let [left, _, right, _] = crate::host::titlebar_slot(width, &controls);
     [left, 1, right, 36]
@@ -139,40 +148,18 @@ unsafe fn desktop_titlebar(
         let coverage = i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0));
         Some((doc, coverage, conversation_id(&route).is_some()))
     }).max_by_key(|(_, coverage, known_conversation)| (*coverage, *known_conversation));
-    let Some((shell, _, _)) = shell else { return Ok(None); };
     let width = relative(RECT { left: host[0], top: host[1], right: host[2], bottom: host[3] })[2];
     let caption_class = VARIANT::from("WinCaptionButtonContainer");
     let caption = ui.CreatePropertyCondition(UIA_ClassNamePropertyId, &caption_class)
         .and_then(|condition| root.FindFirst(TreeScope_Descendants, &condition)).ok()
         .and_then(|element| element.CurrentBoundingRectangle().ok()).map(relative)
         .filter(|r| r[0] >= width / 2 && r[0] < r[2] && r[2] <= width && r[3] > 2 && r[1] < 34);
-    let condition = ui.CreateTrueCondition()?;
-    let mut children = vec![(shell, 0)];
-    let mut controls = Vec::new();
-    let title_roles = [UIA_ButtonControlTypeId, UIA_HyperlinkControlTypeId, UIA_MenuItemControlTypeId,
-        UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId];
-    // Embedded sites are separate UIA documents and can report content at y=0.
-    for _ in 0..160 {
-        let Some((element, depth)) = children.pop() else { break; };
-        let (Ok(rect), Ok(kind)) = (element.CurrentBoundingRectangle(), element.CurrentControlType())
-            else { continue; };
-        let r = relative(rect);
-        if r[3] <= 0 || r[1] >= 34 || (depth > 0 && kind == UIA_DocumentControlTypeId) {
-            continue;
-        }
-        if title_roles.contains(&kind)
-            && r[2] > r[0] && r[3] <= 34
-            && element.CurrentIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())
-        {
-            controls.push(r);
-        }
-        if depth < 22 {
-            if let Ok(items) = element.FindAll(TreeScope_Children, &condition) {
-                children.extend((0..items.Length()?.min(160)).rev()
-                    .filter_map(|i| items.GetElement(i).ok().map(|item| (item, depth + 1))));
-            }
-        }
-    }
+    // The document URL can disappear during navigation. The window still
+    // exposes its header, sometimes inside a wrapper document.
+    let controls = match &shell {
+        Some((doc, _, _)) => crate::host::header_controls(ui, doc, host, scale, [1, 36], 1)?,
+        None => crate::host::header_controls(ui, root, host, scale, [1, 36], 2)?,
+    };
     Ok(Some(desktop_titlebar_slot(width, controls, caption)))
 }
 
@@ -361,8 +348,8 @@ pub fn start_desktop(state: &crate::State, stop: &crate::Stop) -> Option<thread:
                                     }
                                 }
                             }
-                            if refresh_slot {
-                                let geometry = geometry.unwrap();
+                            let title_changed = previous.is_none_or(|old| old.conversation != desktop.conversation || old.label != desktop.label);
+                            if let Some(geometry) = geometry.filter(|_| refresh_slot || title_changed) {
                                 let changed = slots.insert(handle, (geometry, now + Duration::from_secs(15)))
                                     .is_none_or(|(before, _)| before != geometry);
                                 let slot = root.as_ref().ok().zip(frame)
@@ -412,7 +399,7 @@ unsafe fn current_route(element: &IUIAutomationElement) -> windows::core::Result
         .and_then(|pattern| pattern.CurrentValue())
 }
 
-unsafe fn url_matches(element: &IUIAutomationElement, id: &str) -> bool {
+pub(super) unsafe fn url_matches(element: &IUIAutomationElement, id: &str) -> bool {
     current_route(element)
         .is_ok_and(|url| conversation_url(&url.to_string(), id))
 }
@@ -462,10 +449,132 @@ pub(crate) unsafe fn desktop_keys(hwnd: HWND, keys: &[VIRTUAL_KEY]) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchCandidate {
+    name: String,
+    value: String,
+    automation_id: String,
+    help_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchPick {
+    Exact(usize),
+    Pending,
+    Ambiguous,
+}
+
+fn normalized_words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn search_item_matches_title(item_name: &str, expected_title: &str) -> bool {
+    let expected = normalized_words(expected_title);
+    let item = normalized_words(item_name);
+    if expected.is_empty() || item.is_empty() {
+        return false;
+    }
+    if item == expected {
+        return true;
+    }
+    if let Some(rest) = item.strip_prefix(&expected) {
+        if rest.starts_with(' ') {
+            return true;
+        }
+    }
+    // Handle ellipsis-truncated titles inside narrow search rows.
+    for suffix in ["…", "..."] {
+        if let Some((prefix, _)) = item.split_once(suffix) {
+            let prefix = prefix.trim_end();
+            if prefix.chars().count() >= 4 && expected.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn candidate_mentions_id(candidate: &SearchCandidate, id: &str) -> bool {
+    [
+        candidate.name.as_str(),
+        candidate.value.as_str(),
+        candidate.automation_id.as_str(),
+        candidate.help_text.as_str(),
+    ]
+    .into_iter()
+    .any(|field| {
+        field.split_whitespace().any(|word| word == id)
+            || field.contains(id)
+    })
+}
+
+fn pick_search_result(
+    candidates: &[SearchCandidate],
+    id: &str,
+    expected_title: Option<&str>,
+    initial_snapshot: &[String],
+    elapsed: Duration,
+) -> SearchPick {
+    let mut id_matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| candidate_mentions_id(item, id))
+        .map(|(index, _)| index);
+    if let Some(index) = id_matches.next() {
+        return if id_matches.next().is_none() {
+            SearchPick::Exact(index)
+        } else {
+            SearchPick::Ambiguous
+        };
+    }
+
+    let snapshot_changed = candidates.len() != initial_snapshot.len()
+        || candidates
+            .iter()
+            .zip(initial_snapshot.iter())
+            .any(|(item, initial)| item.name != *initial);
+    if !snapshot_changed && elapsed < Duration::from_millis(300) {
+        return SearchPick::Pending;
+    }
+
+    if candidates.len() == 1 {
+        if expected_title.is_some_and(|title| search_item_matches_title(&candidates[0].name, title))
+        {
+            return SearchPick::Exact(0);
+        }
+        if snapshot_changed || elapsed >= Duration::from_millis(400) {
+            return SearchPick::Exact(0);
+        }
+        return SearchPick::Pending;
+    }
+
+    if candidates.len() > 1 {
+        if let Some(title) = expected_title {
+            let filtered = candidates.len() < initial_snapshot.len()
+                || snapshot_changed
+                || elapsed >= Duration::from_millis(350);
+            if filtered {
+                let mut title_matches = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| search_item_matches_title(&item.name, title))
+                    .map(|(index, _)| index);
+                if let Some(index) = title_matches.next() {
+                    if title_matches.next().is_none() {
+                        return SearchPick::Exact(index);
+                    }
+                }
+            }
+        }
+    }
+
+    SearchPick::Pending
+}
+
 unsafe fn search_box(
     ui: &IUIAutomation,
     root: &IUIAutomationElement,
-) -> Option<IUIAutomationValuePattern> {
+) -> Option<(IUIAutomationElement, IUIAutomationValuePattern)> {
     let mut candidates = elements(ui, root, UIA_ComboBoxControlTypeId)
         .ok()?
         .filter_map(|element| {
@@ -477,10 +586,92 @@ unsafe fn search_box(
             {
                 return None;
             }
-            element.GetCurrentPatternAs(UIA_ValuePatternId).ok()
+            let pattern = element.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            Some((element, pattern))
         });
     let search = candidates.next()?;
     candidates.next().is_none().then_some(search)
+}
+
+unsafe fn search_popup_root(
+    ui: &IUIAutomation,
+    box_el: &IUIAutomationElement,
+) -> Option<IUIAutomationElement> {
+    let walker = ui.RawViewWalker().ok()?;
+    let mut current = box_el.clone();
+    for _ in 0..5 {
+        let parent = walker.GetParentElement(&current).ok()?;
+        let kind = parent.CurrentControlType().ok()?;
+        if kind == UIA_WindowControlTypeId {
+            return Some(parent);
+        }
+        if kind == UIA_DocumentControlTypeId {
+            return None;
+        }
+        current = parent;
+    }
+    None
+}
+
+unsafe fn search_result_items(
+    ui: &IUIAutomation,
+    box_el: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+) -> Result<(Vec<IUIAutomationElement>, Vec<SearchCandidate>)> {
+    let scope = search_popup_root(ui, box_el).unwrap_or_else(|| root.clone());
+    let mut items = Vec::new();
+    let mut candidates = Vec::new();
+    for item in elements(ui, &scope, UIA_ListItemControlTypeId)? {
+        if item.CurrentIsOffscreen().is_ok_and(|off| off.as_bool()) {
+            continue;
+        }
+        let name = item.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+        let value = current_route(&item).map(|s| s.to_string()).unwrap_or_default();
+        let automation_id = item
+            .CurrentAutomationId()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let help_text = item
+            .CurrentHelpText()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        items.push(item);
+        candidates.push(SearchCandidate {
+            name,
+            value,
+            automation_id,
+            help_text,
+        });
+    }
+    Ok((items, candidates))
+}
+
+unsafe fn dismiss_search(ui: &IUIAutomation, root: &IUIAutomationElement, hwnd: HWND) {
+    if search_box(ui, root).is_some() && GetForegroundWindow() == hwnd {
+        let _ = desktop_keys(hwnd, &[VK_ESCAPE]);
+        thread::sleep(Duration::from_millis(80));
+        if search_box(ui, root).is_some() && GetForegroundWindow() == hwnd {
+            let _ = desktop_keys(hwnd, &[VK_ESCAPE]);
+        }
+    }
+}
+
+unsafe fn activate_search_item(item: &IUIAutomationElement, hwnd: HWND) -> Result<()> {
+    if let Ok(invoke_pattern) = item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+        if invoke_pattern.Invoke().is_ok() {
+            return Ok(());
+        }
+    }
+    if let Ok(selection) = item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+        if selection.Select().is_ok() {
+            return Ok(());
+        }
+    }
+    if item.CurrentHasKeyboardFocus().is_ok_and(|focused| focused.as_bool()) {
+        desktop_keys(hwnd, &[VK_RETURN])?;
+        return Ok(());
+    }
+    bail!("Antigravity search result cannot be invoked")
 }
 
 unsafe fn invoke_search(
@@ -489,50 +680,92 @@ unsafe fn invoke_search(
     hwnd: HWND,
     id: &str,
 ) -> Result<()> {
+    let expected_title = super::conversation_title(id);
     if search_box(ui, root).is_none() {
-        search_shortcut(hwnd)?;
+        let opened_via_button = named_element(
+            ui,
+            root,
+            UIA_ButtonControlTypeId,
+            &["Search Conversations", "搜索会话", "搜尋對話"],
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|button| invoke(&button).is_ok());
+        if !opened_via_button {
+            search_shortcut(hwnd)?;
+        }
     }
-    let until = Instant::now() + Duration::from_secs(2);
-    let search = loop {
-        if let Some(search) = search_box(ui, root) {
-            break search;
-        }
-        if Instant::now() >= until {
-            bail!("Antigravity conversation search did not open");
-        }
-        thread::sleep(Duration::from_millis(60));
-    };
-    ensure!(
-        GetForegroundWindow() == hwnd,
-        "Antigravity Desktop lost focus"
-    );
-    search.SetValue(&BSTR::from(id))?;
-    let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until {
+    let result = (|| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(2);
+        let (box_el, search) = loop {
+            if let Some(pair) = search_box(ui, root) {
+                break pair;
+            }
+            if Instant::now() >= until {
+                bail!("Antigravity conversation search did not open");
+            }
+            thread::sleep(Duration::from_millis(60));
+        };
         ensure!(
             GetForegroundWindow() == hwnd,
             "Antigravity Desktop lost focus"
         );
-        let mut matches = elements(ui, root, UIA_ListItemControlTypeId)?.filter(|item| {
-            item.CurrentName()
-                .is_ok_and(|name| name.to_string().split_whitespace().any(|word| word == id))
-                && item
-                    .CurrentClassName()
-                    .is_ok_and(|name| name.to_string().contains("data-[highlighted]"))
-        });
-        if let Some(item) = matches.next() {
+        let (_, initial_candidates) = search_result_items(ui, &box_el, root)?;
+        let initial_snapshot: Vec<String> = initial_candidates
+            .into_iter()
+            .map(|candidate| candidate.name)
+            .collect();
+        search.SetValue(&BSTR::from(id))?;
+        let started = Instant::now();
+        let until = started + Duration::from_secs(3);
+        while Instant::now() < until {
             ensure!(
-                matches.next().is_none(),
-                "Antigravity search returned an ambiguous conversation ID"
+                GetForegroundWindow() == hwnd,
+                "Antigravity Desktop lost focus"
             );
-            let invoke: IUIAutomationInvokePattern =
-                item.GetCurrentPatternAs(UIA_InvokePatternId)?;
-            invoke.Invoke()?;
-            return Ok(());
+            let current_value = search.CurrentValue().map(|v| v.to_string()).unwrap_or_default();
+            if current_value == id {
+                let (items, candidates) = search_result_items(ui, &box_el, root)?;
+                match pick_search_result(
+                    &candidates,
+                    id,
+                    expected_title.as_deref(),
+                    &initial_snapshot,
+                    started.elapsed(),
+                ) {
+                    SearchPick::Exact(index) => {
+                        return activate_search_item(&items[index], hwnd);
+                    }
+                    SearchPick::Ambiguous => {
+                        bail!("Antigravity search returned an ambiguous conversation ID");
+                    }
+                    SearchPick::Pending => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        bail!("Antigravity Desktop search did not return the exact conversation ID")
+    })();
+    if result.is_err() {
+        dismiss_search(ui, root, hwnd);
+    }
+    result
+}
+
+unsafe fn wait_current(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    id: &str,
+    timeout: Duration,
+) -> bool {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if current(ui, root, id) {
+            return true;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    bail!("Antigravity Desktop search did not return the exact conversation ID")
+    false
 }
 
 unsafe fn navigate(ui: &IUIAutomation, hwnd: HWND, id: &str, use_sidebar: bool) -> Result<()> {
@@ -549,26 +782,58 @@ unsafe fn navigate(ui: &IUIAutomation, hwnd: HWND, id: &str, use_sidebar: bool) 
     } else {
         None
     };
-    if let Some(link) = link {
-        let invoke: IUIAutomationInvokePattern = link.GetCurrentPatternAs(UIA_InvokePatternId)?;
-        invoke.Invoke()?;
-    } else {
-        invoke_search(ui, &root, hwnd, id)?;
-    }
-    let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        if current(ui, &root, id) {
-            return Ok(());
+    let mut navigated = false;
+    if let Some((link, offscreen)) = link {
+        if offscreen {
+            if let Ok(scroll) = link.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+                let _ = scroll.ScrollIntoView();
+            }
         }
-        thread::sleep(Duration::from_millis(125));
+        if invoke(&link).is_ok() {
+            let wait = if offscreen {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(5)
+            };
+            if wait_current(ui, &root, id, wait) {
+                navigated = true;
+            } else if !offscreen {
+                dismiss_search(ui, &root, hwnd);
+                bail!("Antigravity Desktop did not confirm that it opened the selected conversation");
+            }
+        } else if !offscreen {
+            dismiss_search(ui, &root, hwnd);
+            bail!("Could not invoke the selected Antigravity sidebar conversation");
+        }
     }
-    bail!("Antigravity Desktop did not confirm that it opened the selected conversation")
+    if !navigated {
+        let search_result = invoke_search(ui, &root, hwnd, id);
+        if let Err(error) = search_result {
+            dismiss_search(ui, &root, hwnd);
+            return Err(error);
+        }
+        if !wait_current(ui, &root, id, Duration::from_secs(5)) {
+            dismiss_search(ui, &root, hwnd);
+            bail!("Antigravity Desktop did not confirm that it opened the selected conversation");
+        }
+    }
+    dismiss_search(ui, &root, hwnd);
+    Ok(())
 }
 
-pub fn open(id: &str) -> Result<()> {
-    open_impl(id, true)
+pub fn open(id: &str, target: Option<(String, super::SearchHit)>, opened: impl FnOnce()) -> Result<()> {
+    with_desktop(id, |ui, hwnd| unsafe {
+        navigate(ui, hwnd, id, true)?;
+        opened();
+        if let Some((query, hit)) = target {
+            // A missing index or a new desktop layout must not fail the chat open.
+            let _ = super::reveal::show(ui, hwnd, id, &query, &hit, || GetForegroundWindow() == hwnd);
+        }
+        Ok(())
+    })
 }
 
+#[cfg(test)]
 fn open_impl(id: &str, use_sidebar: bool) -> Result<()> {
     with_desktop(id, |ui, hwnd| unsafe { navigate(ui, hwnd, id, use_sidebar) })
 }
@@ -594,13 +859,8 @@ fn with_desktop<T>(
                 if let Some(&hwnd) = matching_windows(&exe).first() {
                     if ui.ElementFromHandle(hwnd).is_ok_and(|root| {
                         elements(&ui, &root, UIA_DocumentControlTypeId).is_ok_and(|mut docs| {
-                            docs.any(|doc| {
-                                doc.GetCurrentPatternAs::<IUIAutomationValuePattern>(
-                                    UIA_ValuePatternId,
-                                )
-                                .and_then(|p| p.CurrentValue())
-                                .is_ok_and(|url| url.to_string().starts_with("https://127.0.0.1:"))
-                            })
+                            docs.any(|doc| current_route(&doc)
+                                .is_ok_and(|url| desktop_route(&url.to_string()).is_some()))
                         })
                     }) {
                         break hwnd;
@@ -637,9 +897,31 @@ unsafe fn sidebar_link(
     ui: &IUIAutomation,
     root: &IUIAutomationElement,
     id: &str,
-) -> Result<Option<IUIAutomationElement>> {
-    Ok(elements(ui, root, UIA_HyperlinkControlTypeId)?.find(|link| url_matches(link, id)
-        && link.CurrentIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())))
+) -> Result<Option<(IUIAutomationElement, bool)>> {
+    let walker = ui.RawViewWalker().ok();
+    let mut best: Option<((bool, bool), IUIAutomationElement, bool)> = None;
+    for link in elements(ui, root, UIA_HyperlinkControlTypeId)? {
+        if !url_matches(&link, id) {
+            continue;
+        }
+        let offscreen = link
+            .CurrentIsOffscreen()
+            .map(|flag| flag.as_bool())
+            .unwrap_or(true);
+        let in_sidebar_row = walker
+            .as_ref()
+            .and_then(|w| w.GetParentElement(&link).ok())
+            .and_then(|parent| parent.CurrentClassName().ok())
+            .is_some_and(|class| class.to_string().contains("agy-sidebar-row"));
+        let rank = (in_sidebar_row, !offscreen);
+        if rank == (true, true) {
+            return Ok(Some((link, false)));
+        }
+        if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+            best = Some((rank, link, offscreen));
+        }
+    }
+    Ok(best.map(|(_, link, offscreen)| (link, offscreen)))
 }
 
 pub(crate) fn accessible_title_matches(displayed: &str, title: &str) -> bool {
@@ -652,7 +934,7 @@ unsafe fn confirmed_title(
     id: &str,
     expected: &str,
 ) -> Result<bool> {
-    if let Some(link) = sidebar_link(ui, root, id)? {
+    if let Some((link, _)) = sidebar_link(ui, root, id)? {
         return Ok(accessible_title_matches(&link.CurrentName()?.to_string(), expected));
     }
     Ok(elements(ui, root, UIA_DocumentControlTypeId)?.any(|doc| {
@@ -693,14 +975,32 @@ pub fn set_title_icon(id: &str, icon: &str, catalog: &crate::data::Catalog) -> R
         ensure!(focus(hwnd), "Could not bring Antigravity Desktop to the foreground");
         let root = ui.ElementFromHandle(hwnd)?;
         let link = sidebar_link(ui, &root, id)?;
-        let (edit, inline_title) = if let Some(link) = link {
+        let mut inline_target = None;
+        if let Some((link, offscreen)) = link {
+            if offscreen {
+                if let Ok(scroll) = link.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+                    let _ = scroll.ScrollIntoView();
+                }
+                let until = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < until {
+                    if link.CurrentIsOffscreen().is_ok_and(|flag| !flag.as_bool()) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+            if link.CurrentIsOffscreen().is_ok_and(|flag| !flag.as_bool()) {
+                let row = ui.RawViewWalker()?.GetParentElement(&link)?;
+                if let Some(more) = named_element(ui, &row, UIA_ButtonControlTypeId, &["More options", "更多选项", "更多選項"])? {
+                    inline_target = Some((link, row, more));
+                }
+            }
+        }
+        let (edit, inline_title) = if let Some((link, row, more)) = inline_target {
             let title = link.CurrentName()?.to_string();
             if catalog.rename(&title, icon) == title {
                 return Ok(());
             }
-            let row = ui.RawViewWalker()?.GetParentElement(&link)?;
-            let more = named_element(ui, &row, UIA_ButtonControlTypeId, &["More options", "更多选项", "更多選項"])?
-                .context("The selected conversation has no Antigravity menu")?;
             ensure!(GetForegroundWindow() == hwnd, "Antigravity Desktop lost focus");
             let menu = more.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
@@ -760,6 +1060,14 @@ pub fn set_title_icon(id: &str, icon: &str, catalog: &crate::data::Catalog) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titlebar_stays_docked_while_document_is_loading() {
+        let [left, top, right, bottom] = desktop_titlebar_slot(1833, vec![], None);
+        assert!(left >= 320 && right <= 1833 - 140);
+        assert!(left <= 600 && right >= 1233);
+        assert!(top >= 0 && bottom <= 36 && bottom - top >= 34);
+    }
 
     #[test]
     fn titlebar_keeps_the_app_menus_and_caption_buttons_outside_the_slot() {
@@ -886,6 +1194,11 @@ mod tests {
     #[test]
     fn requires_exact_desktop_conversation_url() {
         let id = "d4c72595-09df-402a-bf55-38b1bb7e1361";
+        assert!(conversation_url(&format!("http://127.0.0.1:7000/c/{id}#chat"), id));
+        for invalid in ["127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:7000@other.example",
+                        "127.0.0.1.other.example:7000", "127.0.0.1:+7000", "other.example:7000"] {
+            assert!(!conversation_url(&format!("http://{invalid}/c/{id}"), id));
+        }
         assert!(conversation_url(
             &format!("https://127.0.0.1:9236/c/{id}?x=1"),
             id
@@ -915,6 +1228,108 @@ mod tests {
     fn accessible_names_can_collapse_spaces_in_the_editor_title() {
         assert!(accessible_title_matches("LED 状态 开始", "LED  状态 开始"));
         assert!(!accessible_title_matches("LED 状态", "LED 状态 开始"));
+    }
+
+    #[test]
+    fn search_item_matches_title_with_suffix_and_truncation() {
+        assert!(search_item_matches_title(
+            "🏋🏼‍♂️ X21 FH8333 ISP IR now",
+            "🏋🏼‍♂️ X21 FH8333"
+        ));
+        assert!(search_item_matches_title(
+            "🏋🏼‍♂️ X21  FH8333  ISP IR   2h",
+            "🏋🏼‍♂️ X21 FH8333"
+        ));
+        assert!(search_item_matches_title("PCIE 控制器优化", "PCIE 控制器优化"));
+        assert!(search_item_matches_title("PCIE 控制器优化项目… DEG60_SOM 1d", "PCIE 控制器优化项目完整标题"));
+        assert!(search_item_matches_title("PCIE 控制器优化项目... 1d", "PCIE 控制器优化项目完整标题"));
+        assert!(!search_item_matches_title("X21 FH83330 ISP IR now", "X21 FH8333"));
+        assert!(!search_item_matches_title("Other chat now", "🏋🏼‍♂️ X21 FH8333"));
+        assert!(!search_item_matches_title("PC…", "PCIE 控制器优化"));
+    }
+
+    #[test]
+    fn pick_search_result_handles_id_and_v243_title_filtering() {
+        let id = "bd93d1d9-73ce-431c-93f8-b04a55cf25f9";
+        let item = |name: &str, value: &str, auto_id: &str| SearchCandidate {
+            name: name.into(),
+            value: value.into(),
+            automation_id: auto_id.into(),
+            help_text: String::new(),
+        };
+
+        // Pass 1: exact UUID match in name, automation_id, or value wins immediately.
+        let with_id = vec![
+            item("Recent chat", "", ""),
+            item(&format!("Target {id}"), "", ""),
+        ];
+        assert_eq!(
+            pick_search_result(&with_id, id, None, &["Recent chat".into()], Duration::from_millis(20)),
+            SearchPick::Exact(1)
+        );
+        let with_auto_id = vec![item("Target now", "", id)];
+        assert_eq!(
+            pick_search_result(&with_auto_id, id, None, &["Target now".into()], Duration::from_millis(20)),
+            SearchPick::Exact(0)
+        );
+        let with_value = vec![item("Target now", &format!("http://127.0.0.1:3210/c/{id}"), "")];
+        assert_eq!(
+            pick_search_result(&with_value, id, None, &["Target now".into()], Duration::from_millis(20)),
+            SearchPick::Exact(0)
+        );
+
+        // Pass 1: ambiguous UUID match fails loudly.
+        let dup_id = vec![
+            item(&format!("One {id}"), "", ""),
+            item(&format!("Two {id}"), "", ""),
+        ];
+        assert_eq!(
+            pick_search_result(&dup_id, id, None, &[], Duration::from_millis(50)),
+            SearchPick::Ambiguous
+        );
+
+        // Pass 2: unchanged initial list before filter delay must wait (never mis-click #1 recent chat).
+        let initial_list = vec![
+            item("Recent chat 1 now", "", "base-ui-:r1:-0"),
+            item("Recent chat 2 1h", "", "base-ui-:r1:-1"),
+        ];
+        let initial_names = vec!["Recent chat 1 now".into(), "Recent chat 2 1h".into()];
+        assert_eq!(
+            pick_search_result(&initial_list, id, Some("🏋🏼‍♂️ X21 FH8333"), &initial_names, Duration::from_millis(80)),
+            SearchPick::Pending
+        );
+
+        // Pass 2: Antigravity 2.43 single filtered row without UUID matching title.
+        let single_v243 = vec![item("🏋🏼‍♂️ X21 FH8333 ISP IR now", "", "base-ui-:r21bc:-0")];
+        assert_eq!(
+            pick_search_result(&single_v243, id, Some("🏋🏼‍♂️ X21 FH8333"), &initial_names, Duration::from_millis(80)),
+            SearchPick::Exact(0)
+        );
+
+        // Pass 2: multi-row match disambiguated by expected_title.
+        let multi = vec![
+            item("Other chat referencing uuid 1h", "", "base-ui-:r2:-0"),
+            item("🏋🏼‍♂️ X21 FH8333 ISP IR now", "", "base-ui-:r2:-1"),
+        ];
+        assert_eq!(
+            pick_search_result(&multi, id, Some("🏋🏼‍♂️ X21 FH8333"), &initial_names, Duration::from_millis(120)),
+            SearchPick::Exact(1)
+        );
+
+        // Pass 2: single filtered row with stale or missing DB title resolves after settle delay.
+        let single_stale = vec![item("Renamed X21 ISP IR now", "", "base-ui-:r21bc:-0")];
+        assert_eq!(
+            pick_search_result(&single_stale, id, Some("Old Title"), &initial_names, Duration::from_millis(150)),
+            SearchPick::Exact(0)
+        );
+        assert_eq!(
+            pick_search_result(&single_stale, id, None, &["Renamed X21 ISP IR now".into()], Duration::from_millis(200)),
+            SearchPick::Pending
+        );
+        assert_eq!(
+            pick_search_result(&single_stale, id, None, &["Renamed X21 ISP IR now".into()], Duration::from_millis(450)),
+            SearchPick::Exact(0)
+        );
     }
 
     #[test]

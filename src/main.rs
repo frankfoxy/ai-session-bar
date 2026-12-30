@@ -15,6 +15,7 @@ mod visibility;
 mod runtime;
 mod desktop;
 mod host;
+mod reveal;
 mod guard;
 mod search;
 mod tags;
@@ -264,6 +265,8 @@ pub struct Shared {
     pub snapshot: Option<data::Snapshot>,
     pub recent: Arc<data::Recent>,
     #[serde(skip)]
+    pub(crate) remote_codex: Arc<desktop::remote::View>,
+    #[serde(skip)]
     pub antigravity: Arc<antigravity::View>,
     #[serde(skip)]
     pub antigravity_desktop: antigravity::Desktop,
@@ -296,6 +299,8 @@ pub struct Shared {
     pub action_pending: bool,
     #[serde(skip)]
     pub codex_navigation_result: Option<(String, Result<(), String>)>,
+    #[serde(skip)]
+    pub codex_icon_error: Option<String>,
     pub auto_thread: bool,
     pub fixed_thread: String,
 }
@@ -395,6 +400,9 @@ fn run() -> Result<()> {
         let text=info.payload().downcast_ref::<&str>().copied().or_else(||info.payload().downcast_ref::<String>().map(String::as_str)).unwrap_or("Worker panicked");
         let _=fs::write(&panic_path,serde_json::json!({"time":now(),"message":text.chars().take(512).collect::<String>(),"location":info.location().map(|l|format!("{}:{}",l.file(),l.line()))}).to_string());previous(info);
     }));
+    if settings.antigravity_enabled {
+        let _ = antigravity::repair_feishu_sidecar();
+    }
     ui::run(paths, settings, state, stop.clone())?;
     stop.store(true, Ordering::Relaxed);
     Ok(())

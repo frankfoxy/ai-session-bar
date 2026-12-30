@@ -154,6 +154,39 @@ pub unsafe fn focus(hwnd: HWND) -> bool {
     false
 }
 
+pub unsafe fn restore_foreground(target: HWND) {
+    if target.is_invalid() || !IsWindow(target).as_bool() || !IsWindowVisible(target).as_bool() {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if fg == target {
+        return;
+    }
+    if SetForegroundWindow(target).as_bool() && GetForegroundWindow() == target {
+        return;
+    }
+    let current_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.is_invalid() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(target, None);
+    let attach_fg = fg_tid != 0 && fg_tid != current_tid;
+    let attach_target = target_tid != 0 && target_tid != current_tid && target_tid != fg_tid;
+    let attached_fg = attach_fg && AttachThreadInput(current_tid, fg_tid, true).as_bool();
+    let attached_target =
+        attach_target && AttachThreadInput(current_tid, target_tid, true).as_bool();
+    let _ = BringWindowToTop(target);
+    let _ = SetForegroundWindow(target);
+    if attached_target {
+        let _ = AttachThreadInput(current_tid, target_tid, false);
+    }
+    if attached_fg {
+        let _ = AttachThreadInput(current_tid, fg_tid, false);
+    }
+}
+
 /// Best-effort sidebar expansion before navigating. Never toggle an already
 /// expanded project, and never guess if the accessibility tree is ambiguous.
 pub fn expand_project(hwnd:isize,name:&str) -> Result<bool> {
@@ -275,84 +308,61 @@ impl Tracker {
 }
 
 pub(crate) unsafe fn titlebar(ui: &IUIAutomation, hwnd: isize) -> Result<Option<[i32; 4]>> {
-        if !shown(hwnd) {
-            return Ok(None);
+    if !shown(hwnd) { return Ok(None); }
+    let Some(frame) = bounds(hwnd) else { return Ok(None); };
+    let scale = GetDpiForWindow(HWND(hwnd as *mut _)).max(96) as f64 / 96.;
+    let root = ui.ElementFromHandle(HWND(hwnd as *mut _))?;
+    let width = (f64::from(frame[2] - frame[0]) / scale).round() as i32;
+    let mut controls = header_controls(ui, &root, frame, scale, [2, 42], 1)?;
+    controls.push([width - 140, 0, width, 36]);
+    Ok(Some(titlebar_slot(width, &controls)))
+}
+
+fn header_item(kind: UIA_CONTROLTYPE_ID, r: [i32; 4], band: [i32; 2]) -> bool {
+    // Chromium breadcrumb buttons can extend below the overlay while their text is inside it.
+    r[0] < r[2] && r[1] < band[1] && r[3] > band[0] && (1..=64).contains(&(r[3]-r[1]))
+        && [UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+            UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+            UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+            UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId].contains(&kind)
+}
+
+pub(crate) unsafe fn header_controls(
+    ui: &IUIAutomation, root: &IUIAutomationElement, frame: [i32; 4], scale: f64,
+    band: [i32; 2], document_limit: u8,
+) -> Result<Vec<[i32; 4]>> {
+    let condition = ui.CreateTrueCondition()?;
+    let cache = ui.CreateCacheRequest()?;
+    for property in [UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_IsOffscreenPropertyId, UIA_ClassNamePropertyId] {
+        cache.AddProperty(property)?;
+    }
+    let documents = u8::from(root.CurrentControlType()? == UIA_DocumentControlTypeId);
+    let mut stack = vec![(root.clone(), 0, documents)];
+    let mut controls = Vec::new();
+    let mut visited = 0;
+    while let Some((element, depth, documents)) = stack.pop() {
+        if depth >= 24 || visited >= 240 { continue; }
+        visited += 1;
+        let Ok(children) = element.FindAllBuildCache(TreeScope_Children, &condition, &cache) else { continue; };
+        for i in (0..children.Length()?.min(200)).rev() {
+            let Ok(child) = children.GetElement(i) else { continue; };
+            let (Ok(box_), Ok(kind)) = (child.CachedBoundingRectangle(), child.CachedControlType()) else { continue; };
+            let r = [box_.left-frame[0], box_.top-frame[1], box_.right-frame[0], box_.bottom-frame[1]]
+                .map(|v| (f64::from(v) / scale).round() as i32);
+            if r[0] >= r[2] || r[3] <= band[0] || r[1] >= band[1] { continue; }
+            let docs = documents + u8::from(kind == UIA_DocumentControlTypeId);
+            if docs > document_limit { continue; }
+            if kind == UIA_PaneControlTypeId && child.CachedClassName().is_ok_and(|s| s == "CodexSessionBarRust") { continue; }
+            if header_item(kind, r, band) && child.CachedIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                controls.push(r);
+            }
+            if kind != UIA_TextControlTypeId && kind != UIA_ImageControlTypeId {
+                stack.push((child, depth+1, docs));
+            }
         }
-        let Some(rect) = bounds(hwnd) else {
-            return Ok(None);
-        };
-        let scale = GetDpiForWindow(HWND(hwnd as *mut _)).max(96) as f64 / 96.0;
-        let root = ui.ElementFromHandle(HWND(hwnd as *mut _))?;
-        let condition = ui.CreateTrueCondition()?;
-        let mut controls = Vec::new();
-        let mut count = 0;
-        unsafe fn visit(
-            element: &IUIAutomationElement,
-            condition: &IUIAutomationCondition,
-            host: [i32; 4],
-            scale: f64,
-            depth: u32,
-            documents: u32,
-            count: &mut usize,
-            controls: &mut Vec<[i32; 4]>,
-        ) -> windows::core::Result<()> {
-            if depth > 22 || *count >= 160 {
-                return Ok(());
-            }
-            let r = element.CurrentBoundingRectangle()?;
-            if r.bottom <= host[1] || r.top as f64 >= host[1] as f64 + 40.0 * scale {
-                return Ok(());
-            }
-            *count += 1;
-            let kind = element.CurrentControlType()?.0;
-            let mut documents = documents;
-            if kind == 50030 {
-                if documents > 0 {
-                    return Ok(());
-                }
-                documents += 1;
-            }
-            if matches!(kind, 50000 | 50005 | 50010 | 50011 | 50020)
-                && r.bottom as f64 <= host[1] as f64 + 44.0 * scale
-            {
-                controls.push([
-                    ((r.left - host[0]) as f64 / scale).round() as i32,
-                    ((r.top - host[1]) as f64 / scale).round() as i32,
-                    ((r.right - host[0]) as f64 / scale).round() as i32,
-                    ((r.bottom - host[1]) as f64 / scale).round() as i32,
-                ]);
-            }
-            let children = element.FindAll(TreeScope_Children, condition)?;
-            for index in 0..children.Length()? {
-                let _ = visit(
-                    &children.GetElement(index)?,
-                    condition,
-                    host,
-                    scale,
-                    depth + 1,
-                    documents,
-                    count,
-                    controls,
-                );
-                if *count >= 160 {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        visit(
-            &root,
-            &condition,
-            rect,
-            scale,
-            0,
-            0,
-            &mut count,
-            &mut controls,
-        )?;
-        let width = ((rect[2] - rect[0]) as f64 / scale).round() as i32;
-        controls.push([width - 140, 0, width, 36]);
-        Ok(Some(titlebar_slot(width, &controls)))
+    }
+    Ok(controls)
 }
 impl Drop for Tracker {
     fn drop(&mut self) {
@@ -370,6 +380,7 @@ pub fn titlebar_slot(width: i32, controls: &[[i32; 4]]) -> [i32; 4] {
     let mut intervals: Vec<_> = controls
         .iter()
         .filter(|r| r[2] > r[0] && r[3] > 2 && r[1] < 42)
+        .filter(|r| r[2] > 0 && r[0] < width)
         .map(|r| ((r[0] - 8).max(0), (r[2] + 8).min(width)))
         .collect();
     intervals.sort();
@@ -432,23 +443,28 @@ pub fn start(paths: &Paths, state: &State, stop: &Stop) -> Vec<thread::JoinHandl
         let mut tracker = None;
         let mut last_geometry = None;
         let mut layout_checked = Instant::now();
+        let mut last_title = String::new();
+        let mut secondary_layouts = std::collections::HashMap::new();
         let store = Store::new(&p);
         let mut secondary: Vec<DockedWindow> = Vec::new();
         while !done.load(Ordering::Relaxed) {
             if tracker.is_none() {
                 tracker = Tracker::new().ok();
             }
-            let hwnd = s.lock().unwrap().host;
+            let (hwnd, title, fallback) = {
+                let live = s.lock().unwrap();
+                (live.host, live.view_label.clone(), Duration::from_secs(live.refresh_options.fallback_secs.min(15)))
+            };
             if hwnd != 0 {
                 let geometry = bounds(hwnd).map(|r| (hwnd,r[2]-r[0],GetDpiForWindow(HWND(hwnd as *mut _))));
-                let fallback=s.lock().unwrap().refresh_options.fallback_secs;
-                if geometry!=last_geometry || layout_checked.elapsed()>=Duration::from_secs(fallback) {
+                if geometry!=last_geometry || title != last_title || layout_checked.elapsed()>=fallback {
                   if let Some(t) = &tracker {
                     if let Ok(Some(slot)) = t.titlebar(hwnd) {
                         let mut live = s.lock().unwrap();
                         live.slot = Some(slot);
                         live.slot_host = hwnd;
                         last_geometry=geometry;
+                        last_title=title;
                         layout_checked=Instant::now();
                     }
                   }
@@ -463,13 +479,22 @@ pub fn start(paths: &Paths, state: &State, stop: &Stop) -> Vec<thread::JoinHandl
                             .and_then(|root| root.FindFirst(TreeScope_Descendants, &condition).ok())
                             .and_then(|doc| doc.CurrentName().ok()).map(|name| name.to_string()).unwrap_or_default();
                         let previous = secondary.iter().find(|row| row.hwnd == window);
-                        let (conversation, slot) = match previous {
-                            Some(previous) if previous.label == label => (previous.conversation.clone(), previous.slot),
-                            _ => (store.resolve(&label).ok().flatten(), t.titlebar(window).ok().flatten()),
+                        let same = previous.filter(|row| row.label == label);
+                        let conversation = match same {
+                            Some(row) => row.conversation.clone(),
+                            None => store.resolve(&label).ok().flatten(),
+                        };
+                        let geometry = bounds(window).map(|r| (r[2]-r[0], r[3]-r[1], GetDpiForWindow(HWND(window as *mut _))));
+                        let slot = if same.is_some() && secondary_layouts.get(&window).is_some_and(|&(g, until)| g == geometry && Instant::now() < until) {
+                            same.and_then(|r| r.slot)
+                        } else {
+                            secondary_layouts.insert(window, (geometry, Instant::now()+fallback));
+                            t.titlebar(window).ok().flatten()
                         };
                         next.push(DockedWindow { hwnd: window, label, conversation, slot });
                     }
                 }
+                secondary_layouts.retain(|id, _| next.iter().any(|r| r.hwnd == *id));
                 if next != secondary { s.lock().unwrap().codex_windows = next.clone(); secondary = next; }
             }
             for _ in 0..10 {
@@ -517,6 +542,17 @@ mod tests {
         ));
         assert!(!main_window_candidate("codex", false, WS_CHILD.0, 0));
     }
+    #[test]
+    fn breadcrumb_that_extends_past_the_bar_blocks_its_horizontal_span() {
+        let band = [1, 36];
+        let breadcrumb = [273, 11, 656, 39];
+        assert!(header_item(UIA_HyperlinkControlTypeId, breadcrumb, band));
+        assert!(header_item(UIA_TextControlTypeId, breadcrumb, band));
+        assert!(!header_item(UIA_TextControlTypeId, [270, 45, 656, 63], band));
+        assert!(!header_item(UIA_GroupControlTypeId, [0, 0, 1144, 44], band));
+        assert_eq!(titlebar_slot(1144, &[[20, 11, 190, 39], breadcrumb, [990, 1, 1144, 39]]), [664, 2, 982, 42]);
+    }
+
     #[test]
     fn blank_slot_avoids_menus() {
         assert_eq!(

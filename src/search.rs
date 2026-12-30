@@ -139,6 +139,52 @@ mod label_tests {
 fn compact(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
+
+// Body searches use whole syllables in adjacent Chinese characters. Title
+// autocomplete still accepts initials and unfinished syllables.
+pub(crate) fn body_pinyin_term(term: &str) -> bool {
+    (3..=64).contains(&term.len()) && term.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+pub(crate) fn body_pinyin_range(text: &str, term: &str) -> Option<(usize, usize)> {
+    if !body_pinyin_term(term) {
+        return None;
+    }
+    // Each bit represents a reachable byte offset in the ASCII query. Retain
+    // all pronunciations without materializing combinations of polyphones.
+    for (start, first) in text.char_indices().filter(|(_, c)| !c.is_ascii()) {
+        let Some(sounds) = first.to_pinyin_multi() else { continue };
+        let mut positions = advance_pinyin(1, sounds, term);
+        let mut end = start + first.len_utf8();
+        for c in text[end..].chars() {
+            if positions == 0 || positions & (1u128 << term.len()) != 0 {
+                break;
+            }
+            let Some(sounds) = c.to_pinyin_multi() else { break };
+            positions = advance_pinyin(positions, sounds, term);
+            end += c.len_utf8();
+        }
+        if positions & (1u128 << term.len()) != 0 {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn advance_pinyin(mut positions: u128, sounds: pinyin::PinyinMulti, term: &str) -> u128 {
+    let mut next = 0;
+    while positions != 0 {
+        let at = positions.trailing_zeros() as usize;
+        positions &= positions - 1;
+        for sound in sounds {
+            let sound = sound.plain();
+            if term[at..].starts_with(sound) {
+                next |= 1 << (at + sound.len());
+            }
+        }
+    }
+    next
+}
 impl SearchText {
     fn new(source: &str, title: &str) -> Self {
         let mut spans=Vec::new();for (at,c) in title.char_indices(){for lower in c.to_lowercase(){if lower.is_alphanumeric(){spans.push((at,at+c.len_utf8()));}}}

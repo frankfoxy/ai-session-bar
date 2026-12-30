@@ -9,6 +9,7 @@ enum ChatCopyAction {
     Link,
     Title,
     Markdown,
+    Export,
     Directory,
 }
 
@@ -19,12 +20,14 @@ impl ChatCopyAction {
             Self::Link => "Copy deeplink",
             Self::Title => "Copy chat title",
             Self::Markdown => "Copy as Markdown",
+            Self::Export => "Export chat… (PDF / MD / TXT / HTML)",
             Self::Directory => "Copy working directory",
         }
     }
 }
 
 struct ChatMenu {
+    remote: bool,
     id: String,
     title: String,
     directory: String,
@@ -39,9 +42,11 @@ impl ChatMenu {
 
     fn actions(&self) -> &'static [ChatCopyAction] {
         use ChatCopyAction::*;
+        if self.remote {return &[Id, Link, Title];}
         match self.provider() {
             Provider::Codex => &[Id, Link, Title, Markdown, Directory],
-            Provider::Claude | Provider::Antigravity => &[Id, Title],
+            Provider::Antigravity => &[Id, Title, Markdown, Export],
+            Provider::Claude => &[Id, Title],
         }
     }
 
@@ -69,7 +74,7 @@ impl ChatMenu {
             )),
             ChatCopyAction::Title => Some(self.title.clone()),
             ChatCopyAction::Directory => Some(self.directory.clone()),
-            ChatCopyAction::Markdown => None,
+            ChatCopyAction::Markdown | ChatCopyAction::Export => None,
         }
     }
 }
@@ -97,7 +102,41 @@ impl App {
         let (paths,id,title)=(self.paths.clone(),menu.id.strip_prefix("codex:").unwrap_or(&menu.id).to_owned(),menu.title.clone());
         let (tx,rx)=std::sync::mpsc::sync_channel(1);self.chat_copy=Some(rx);
         self.set_copy_note("Preparing Markdown…".into());
-        std::thread::spawn(move||{let result=data::Store::new(&paths).markdown(&id,&title).map_err(|e|format!("{e:#}"));let _=tx.send(result);});
+        let ag=menu.provider()==Provider::Antigravity;
+        std::thread::spawn(move||{
+            let result=if ag {crate::antigravity::export::markdown(&id,&title)}
+                else {data::Store::new(&paths).markdown(&id,&title)};
+            let _=tx.send(result.map_err(|e|format!("{e:#}")));
+        });
+    }
+    unsafe fn start_chat_export(&mut self, menu:&ChatMenu) {
+        if self.chat_export.is_some(){return;}
+        let (key,title,runtime)=(menu.id.clone(),menu.title.clone(),self.paths.runtime.clone());
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        self.chat_export=Some(rx);
+        let zh=crate::locale::chinese();
+        self.set_copy_note(if zh{"正在导出会话…"}else{"Exporting chat…"}.into());
+        std::thread::spawn(move||{
+            let result=crate::antigravity::export::choose_and_save(&key,&title,&runtime,zh);
+            let _=tx.send(result.map_err(|e|format!("{e:#}")));
+        });
+    }
+    unsafe fn finish_chat_export(&mut self){
+        let Some(rx)=&self.chat_export else{return};
+        let result=match rx.try_recv(){
+            Ok(value)=>value,
+            Err(std::sync::mpsc::TryRecvError::Empty)=>return,
+            Err(_)=>Err("Export worker stopped".into()),
+        };
+        self.chat_export=None;
+        let zh=crate::locale::chinese();
+        let (label,body)=match result{
+            Ok(None)=>{self.set_copy_note(String::new());return},
+            Ok(Some(info))=>(if zh{"会话已导出"}else{"Chat exported"},info),
+            Err(e)=>(if zh{"导出失败"}else{"Export failed"},e),
+        };
+        self.show_tray_notice(label,&body);
+        self.set_copy_note(format!("{label} · {}",body.lines().next().unwrap_or_default()));
     }
     unsafe fn finish_chat_copy(&mut self){
         let result=self.chat_copy.as_ref().and_then(|rx|match rx.try_recv(){Ok(value)=>Some(value),Err(std::sync::mpsc::TryRecvError::Disconnected)=>Some(Err("Markdown worker stopped".into())),Err(_)=>None});
@@ -112,7 +151,9 @@ impl App {
     }
     unsafe fn execute_chat_copy(&mut self, owner: HWND, menu: &ChatMenu, action: ChatCopyAction) {
         if self.testing || !menu.enabled(action) { return; }
-        if action == ChatCopyAction::Markdown {
+        if action == ChatCopyAction::Export {
+            self.start_chat_export(menu);
+        } else if action == ChatCopyAction::Markdown {
             self.start_chat_copy(menu);
         } else if let Some(text) = menu.text(action) {
             match copy_clipboard(owner, &text) {
@@ -123,12 +164,13 @@ impl App {
     }
 
     fn copy_menu(&self, id: String, title: String) -> ChatMenu {
-        let directory = if Provider::of(&id) == Provider::Codex {
+        let remote=self.state.lock().unwrap().remote_codex.rows.iter().any(|r|r.id==id);
+        let directory = if !remote && Provider::of(&id) == Provider::Codex {
             data::Store::new(&self.paths).directory(id.strip_prefix("codex:").unwrap_or(&id)).unwrap_or_default()
         } else {
             String::new()
         };
-        ChatMenu { id, title, directory, x: 0., y: 0., cursor: 0 }
+        ChatMenu { remote, id, title, directory, x: 0., y: 0., cursor: 0 }
     }
 
     fn chat_menu_rect(&self) -> Option<D2D_RECT_F> {
@@ -288,7 +330,7 @@ unsafe fn verify_chat_menu_and_language(app:&mut App,paths:&Paths)->Result<()> {
 #[cfg(test)] mod chat_copy_tests {
     use super::*;
     #[test] fn copy_formats_preserve_chat_identity_title_and_directory(){
-        let menu=ChatMenu{id:"chat-id".into(),title:"相机 [联调]".into(),directory:"D:\\project\\相机".into(),x:0.,y:0.,cursor:0};
+        let menu=ChatMenu{remote:false,id:"chat-id".into(),title:"相机 [联调]".into(),directory:"D:\\project\\相机".into(),x:0.,y:0.,cursor:0};
         assert_eq!(menu.text(ChatCopyAction::Id).unwrap(),"codex:chat-id");
         assert_eq!(menu.text(ChatCopyAction::Link).unwrap(),"codex://threads/chat-id");
         assert!(menu.enabled(ChatCopyAction::Markdown));
@@ -299,8 +341,9 @@ unsafe fn verify_chat_menu_and_language(app:&mut App,paths:&Paths)->Result<()> {
         assert_eq!(prefixed.text(ChatCopyAction::Link).unwrap(), "codex://threads/chat-id");
         assert!(prefixed.text(ChatCopyAction::Directory).is_none());
         for id in ["claude:local_41d07298-f489-4322-bb27-8cd18b9e0bd4", "antigravity:d4c72595-09df-402a-bf55-38b1bb7e1361"] {
-            let external = ChatMenu { id: id.into(), title: "本地会话".into(), directory: String::new(), x: 0., y: 0., cursor: 0 };
-            assert_eq!(external.actions(), &[ChatCopyAction::Id, ChatCopyAction::Title]);
+            let external = ChatMenu { remote:false, id: id.into(), title: "本地会话".into(), directory: String::new(), x: 0., y: 0., cursor: 0 };
+            assert_eq!(external.enabled(ChatCopyAction::Export),id.starts_with("antigravity:"));
+            assert_eq!(external.enabled(ChatCopyAction::Markdown),id.starts_with("antigravity:"));
             assert_eq!(external.text(ChatCopyAction::Id).as_deref(), Some(id));
             assert_eq!(external.text(ChatCopyAction::Title).as_deref(), Some("本地会话"));
         }

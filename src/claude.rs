@@ -1,6 +1,6 @@
 //! Read Claude Desktop's local Code sessions and navigate through its native UI.
 use crate::{
-    antigravity::navigation::{accessible_title_matches, desktop_keys, elements, invoke},
+    antigravity::navigation::{accessible_title_matches, elements, invoke},
     data::{Activity, Catalog, Row},
     host::{cached_document_route, focus, CachedElements},
     replies::{excerpt, Preview},
@@ -29,7 +29,9 @@ use windows::{
 };
 
 const PREFIX: &str = "claude:";
-const MAX_TAIL: u64 = 768 * 1024;
+const REVERSE_CHUNK: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 
 fn uuid(s: &str) -> bool {
     s.len() == 36
@@ -240,6 +242,9 @@ pub struct Desktop {
     header_width: i32,
     waiting: bool,
     running: bool,
+    speed_running: bool,
+    sidebar_waiting: Vec<String>,
+    sidebar_running: Vec<String>,
 }
 
 #[derive(Default)]
@@ -254,10 +259,20 @@ pub struct View {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct SpawnedFrom {
+    btw: bool,
+    side_session: bool,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Session {
     session_id: String,
     cli_session_id: String,
+    history_only_cli_session_id: Option<String>,
+    prior_cli_session_ids: Vec<String>,
     forked_from_session_id: Option<String>,
+    spawned_from: Option<SpawnedFrom>,
     title: String,
     cwd: String,
     model: String,
@@ -459,16 +474,177 @@ fn visible_text(content: &Value) -> String {
         .join("\n")
 }
 
-fn transcript_tail(path: &Path, limit: u64) -> Result<(Vec<u8>, bool)> {
+fn is_non_dialogue_prefix(line: &[u8]) -> bool {
+    let Some(start) = line.iter().position(|byte| !byte.is_ascii_whitespace()) else {
+        return true;
+    };
+    let Some(rest) = line[start..].strip_prefix(b"{\"type\":\"") else {
+        return false;
+    };
+    !(rest.starts_with(b"user\"")
+        || rest.starts_with(b"assistant\"")
+        || rest.starts_with(b"last-prompt\""))
+}
+
+fn scan_transcript_reverse(
+    path: &Path,
+    max_scan: u64,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> Result<()> {
     let mut file = fs::File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(limit);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    Ok((bytes, start > 0))
+    let mut remaining = file.metadata()?.len();
+    let floor = remaining.saturating_sub(max_scan);
+    let mut tail: Vec<u8> = Vec::new();
+    let mut tail_oversized = false;
+    while remaining > floor {
+        let read_len = ((remaining - floor) as usize).min(REVERSE_CHUNK);
+        remaining -= read_len as u64;
+        file.seek(SeekFrom::Start(remaining))?;
+        let mut buf = vec![0u8; read_len];
+        file.read_exact(&mut buf)?;
+        let mut end = buf.len();
+        while let Some(pos) = buf[..end].iter().rposition(|&byte| byte == b'\n') {
+            let seg = &buf[pos + 1..end];
+            if !tail_oversized {
+                if tail.is_empty() {
+                    if !seg.is_empty() && visit(seg) {
+                        return Ok(());
+                    }
+                } else if seg.len() + tail.len() <= MAX_LINE_BYTES {
+                    let mut combined = Vec::with_capacity(seg.len() + tail.len());
+                    combined.extend_from_slice(seg);
+                    combined.extend_from_slice(&tail);
+                    if visit(&combined) {
+                        return Ok(());
+                    }
+                }
+            }
+            tail.clear();
+            tail_oversized = false;
+            end = pos;
+        }
+        let seg = &buf[..end];
+        if !tail_oversized && !seg.is_empty() {
+            if seg.len() + tail.len() > MAX_LINE_BYTES {
+                tail.clear();
+                tail_oversized = true;
+            } else {
+                let mut combined = Vec::with_capacity(seg.len() + tail.len());
+                combined.extend_from_slice(seg);
+                combined.extend_from_slice(&tail);
+                tail = combined;
+            }
+        }
+    }
+    if floor == 0 && !tail_oversized && !tail.is_empty() {
+        let _ = visit(&tail);
+    }
+    Ok(())
+}
+
+fn strip_tagged_blocks(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_prefix) {
+        let after_prefix = &rest[start + open_prefix.len()..];
+        let is_tag = after_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace());
+        if !is_tag {
+            let split = start + open_prefix.len();
+            out.push_str(&rest[..split]);
+            rest = after_prefix;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        let Some(open_end) = after_prefix.find('>') else {
+            return out;
+        };
+        let body = &after_prefix[open_end + 1..];
+        let Some(close_pos) = body.find(close_tag) else {
+            return out;
+        };
+        rest = &body[close_pos + close_tag.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unwrap_tag_prefix(input: &str, tag_prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(tag_prefix) {
+        let after_prefix = &rest[start + tag_prefix.len()..];
+        let is_tag = after_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace());
+        if !is_tag {
+            let split = start + tag_prefix.len();
+            out.push_str(&rest[..split]);
+            rest = after_prefix;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        let Some(end) = after_prefix.find('>') else {
+            rest = "";
+            break;
+        };
+        rest = &after_prefix[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_user_text(raw: &str) -> String {
+    let without_reminders = strip_tagged_blocks(raw, "<system-reminder", "</system-reminder>");
+    let unwrapped = unwrap_tag_prefix(&without_reminders, "<pasted_content");
+    let unwrapped = unwrap_tag_prefix(&unwrapped, "</pasted_content");
+    let lines: Vec<&str> = unwrapped
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !(trimmed.starts_with("<!-- reply") && trimmed.ends_with("-->"))
+        })
+        .collect();
+    let cleaned = lines.join("\n");
+    let text = cleaned.trim();
+    const HIDDEN_PREFIXES: &[&str] = &[
+        "<local-command-",
+        "<command-name>",
+        "<command-message>",
+        "<task-notification>",
+        "<side-sessions-event>",
+        "<ci-monitor-event>",
+        "<github-webhook-activity>",
+        "<fabled-glacier-event>",
+    ];
+    if text.is_empty()
+        || HIDDEN_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+        || matches!(
+            text,
+            "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+        )
+    {
+        String::new()
+    } else {
+        text.to_owned()
+    }
 }
 
 impl Session {
+    fn is_btw_side_chat(&self) -> bool {
+        self.spawned_from.as_ref().is_some_and(|spawn| spawn.btw)
+    }
+
+    fn transcript<'a>(&'a self, paths: &'a HashMap<String, PathBuf>) -> Option<(&'a str, &'a PathBuf)> {
+        std::iter::once(self.cli_session_id.as_str())
+            .chain(self.history_only_cli_session_id.as_deref())
+            .chain(self.prior_cli_session_ids.iter().rev().map(String::as_str))
+            .find_map(|id| paths.get(id).map(|path| (id, path)))
+    }
+
     fn has_pending_turn(&self) -> bool {
         self.latest_user_frame_at.is_some_and(|at| at > self.last_turn_edge_at)
     }
@@ -490,7 +666,8 @@ impl Session {
 
 pub(crate) fn completion_is_current(key: &str, turns: u64, at: f64) -> bool {
     id(key).and_then(|native| read_session(native, &unique_session_file(native)?))
-        .is_some_and(|session| !session.is_archived && session.completed_turns == Some(turns)
+        .is_some_and(|session| !session.is_archived && !session.is_btw_side_chat()
+            && session.completed_turns == Some(turns)
             && session.completion_at() == Some(at) && session.failure_at().is_none())
 }
 
@@ -498,48 +675,133 @@ fn message(event: &Value) -> Option<(bool, String)> {
     if event["isSidechain"] == true || event["isMeta"] == true || event["isVisibleInTranscriptOnly"] == true {
         return None;
     }
-    let user = match event["message"]["role"].as_str()? {
+    let role = event["message"]["role"].as_str()?;
+    if let Some(kind) = event["type"].as_str() {
+        if kind != role {
+            return None;
+        }
+    }
+    let user = match role {
         "user" => true, "assistant" => false, _ => return None,
     };
-    let value = visible_text(&event["message"]["content"]);
-    let text = value.trim();
-    if text.is_empty() || text.starts_with("<local-command-") || text.starts_with("<command-name>") {
+    if user {
+        if let Some(kind) = event["origin"]["kind"].as_str() {
+            if kind != "human" {
+                return None;
+            }
+        }
+        let cleaned = clean_user_text(&visible_text(&event["message"]["content"]));
+        if cleaned.is_empty() {
+            return None;
+        }
+        Some((true, cleaned))
+    } else {
+        let value = visible_text(&event["message"]["content"]);
+        if value.trim().is_empty() {
+            return None;
+        }
+        Some((false, value))
+    }
+}
+
+fn last_prompt_event(event: &Value, cli: &str, parent: Option<&str>) -> Option<String> {
+    if event["type"] != "last-prompt" {
         return None;
     }
-    Some((user, value))
+    let source = event["sessionId"].as_str()?;
+    if source != cli && Some(source) != parent {
+        return None;
+    }
+    let cleaned = clean_user_text(event["lastPrompt"].as_str()?);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn preview(path: &Path, cli: &str, parent: Option<&str>, full_reply: bool) -> Result<(String, Preview)> {
-    let limit = if full_reply { 4 * 1024 * 1024 } else { MAX_TAIL };
-    let (bytes, skipped) = transcript_tail(path, limit)?;
-    let mut prompt = String::new();
-    let mut answer = String::new();
-    let mut previous = String::new();
-    let mut local_seen = false;
-    for line in bytes.split(|&b| b == b'\n').skip(usize::from(skipped)) {
+    let mut local_prompt = String::new();
+    let mut local_answer = String::new();
+    let mut local_previous = String::new();
+    let mut local_user_after_reply = false;
+    let mut parent_prompt = String::new();
+    let mut parent_answer = String::new();
+    let mut parent_previous = String::new();
+    let mut parent_user_after_reply = false;
+    let mut fallback_last_prompt = String::new();
+    scan_transcript_reverse(path, MAX_SCAN_BYTES, |line| {
+        if is_non_dialogue_prefix(line) {
+            return false;
+        }
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
+            return false;
         };
-        let source = event["sessionId"].as_str();
-        if source == Some(cli) {
-            local_seen = true;
-        } else if local_seen || parent.is_none() || source != parent {
-            continue;
-        }
-        let Some((user, text)) = message(&event) else { continue };
-        if user {
-            prompt = excerpt(&text);
-            if !answer.is_empty() {
-                previous = std::mem::take(&mut answer);
+        if fallback_last_prompt.is_empty() {
+            if let Some(lp) = last_prompt_event(&event, cli, parent) {
+                fallback_last_prompt = excerpt(&lp);
+                return false;
             }
-        } else {
-            answer = if full_reply { text.trim().to_owned() } else { excerpt(&text) };
         }
-    }
-    let reply = if !answer.is_empty() {
-        Preview::Text(answer)
-    } else if !previous.is_empty() {
-        Preview::Previous(previous)
+        let source = event["sessionId"].as_str();
+        let Some((user, text)) = message(&event) else {
+            return false;
+        };
+        if source == Some(cli) {
+            if user {
+                if local_prompt.is_empty() {
+                    local_prompt = excerpt(&text);
+                    if local_answer.is_empty() {
+                        local_user_after_reply = true;
+                    }
+                }
+            } else {
+                let reply_text = if full_reply { text.trim().to_owned() } else { excerpt(&text) };
+                if !local_user_after_reply && local_answer.is_empty() {
+                    local_answer = reply_text;
+                } else if local_user_after_reply && local_previous.is_empty() {
+                    local_previous = reply_text;
+                }
+            }
+        } else if parent.is_some() && source == parent {
+            if user {
+                if local_prompt.is_empty() && !local_answer.is_empty() {
+                    local_prompt = excerpt(&text);
+                } else if parent_prompt.is_empty() {
+                    parent_prompt = excerpt(&text);
+                    if parent_answer.is_empty() {
+                        parent_user_after_reply = true;
+                    }
+                }
+            } else {
+                let reply_text = if full_reply { text.trim().to_owned() } else { excerpt(&text) };
+                if local_user_after_reply && local_previous.is_empty() {
+                    local_previous = reply_text.clone();
+                }
+                if !parent_user_after_reply && parent_answer.is_empty() {
+                    parent_answer = reply_text;
+                } else if parent_user_after_reply && parent_previous.is_empty() {
+                    parent_previous = reply_text;
+                }
+            }
+        }
+        (!local_prompt.is_empty() && (!local_answer.is_empty() || !local_previous.is_empty()))
+            || (local_prompt.is_empty()
+                && local_answer.is_empty()
+                && !parent_prompt.is_empty()
+                && (!parent_answer.is_empty() || !parent_previous.is_empty()))
+    })?;
+    let prompt = if !local_prompt.is_empty() {
+        local_prompt
+    } else if !parent_prompt.is_empty() {
+        parent_prompt
+    } else {
+        fallback_last_prompt
+    };
+    let reply = if !local_answer.is_empty() {
+        Preview::Text(local_answer)
+    } else if !local_previous.is_empty() {
+        Preview::Previous(local_previous)
+    } else if !parent_answer.is_empty() {
+        Preview::Text(parent_answer)
+    } else if !parent_previous.is_empty() {
+        Preview::Previous(parent_previous)
     } else {
         Preview::Empty
     };
@@ -558,18 +820,14 @@ fn read_exchange(native: &str, full_reply: bool) -> Result<(String, Preview)> {
     let records = sessions(&stores());
     let session = records.get(native).context("Claude Desktop session unavailable")?;
     let paths = transcripts();
-    preview(
-        paths
-            .get(&session.cli_session_id)
-            .context("Claude Code transcript unavailable")?,
-        &session.cli_session_id,
-        session.parent_cli(&records),
-        full_reply,
-    )
+    let (cli, path) = session
+        .transcript(&paths)
+        .context("Claude Code transcript unavailable")?;
+    preview(path, cli, session.parent_cli(&records), full_reply)
 }
 
 // The Desktop observer shares the transcript format with hover previews and
-// only rereads each bounded tail when the underlying file changes.
+// only rereads when the underlying file changes.
 #[derive(Default)]
 struct ListPrompts(HashMap<String, CachedPrompt>);
 
@@ -580,15 +838,43 @@ struct CachedPrompt {
     prompt: String,
 }
 
+fn prompt_from_line(line: &[u8], cli: &str, parent: Option<&str>) -> Option<String> {
+    if is_non_dialogue_prefix(line) {
+        return None;
+    }
+    let event: Value = serde_json::from_slice(line).ok()?;
+    if let Some(text) = last_prompt_event(&event, cli, parent) {
+        return Some(crate::replies::prompt_excerpt(&text));
+    }
+    let source = event["sessionId"].as_str()?;
+    if (source != cli && Some(source) != parent) || event["message"]["role"] != "user" {
+        return None;
+    }
+    match message(&event) {
+        Some((true, text)) => Some(crate::replies::prompt_excerpt(&text)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn latest_list_prompt(bytes: &[u8], cli: &str, parent: Option<&str>) -> String {
-    bytes.rsplit(|&byte| byte == b'\n').find_map(|line| {
-        let event: Value = serde_json::from_slice(line).ok()?;
-        let source = event["sessionId"].as_str()?;
-        if (source != cli && Some(source) != parent) || event["message"]["role"] != "user" {
-            return None;
+    bytes
+        .rsplit(|&byte| byte == b'\n')
+        .find_map(|line| prompt_from_line(line, cli, parent))
+        .unwrap_or_default()
+}
+
+fn scan_latest_list_prompt(path: &Path, cli: &str, parent: Option<&str>) -> Result<String> {
+    let mut found = String::new();
+    scan_transcript_reverse(path, MAX_SCAN_BYTES, |line| {
+        if let Some(prompt) = prompt_from_line(line, cli, parent) {
+            found = prompt;
+            true
+        } else {
+            false
         }
-        message(&event).map(|(_, text)| crate::replies::prompt_excerpt(&text))
-    }).unwrap_or_default()
+    })?;
+    Ok(found)
 }
 
 impl ListPrompts {
@@ -598,17 +884,10 @@ impl ListPrompts {
         if let Some(cached) = cached.filter(|cached| !force && cached.stamp == stamp) {
             return cached.prompt.clone();
         }
-        let Ok((bytes, skipped)) = transcript_tail(path, MAX_TAIL) else {
+        let Ok(mut prompt) = scan_latest_list_prompt(path, cli, parent) else {
             return cached.map(|cached| cached.prompt.clone()).unwrap_or_default();
         };
-        let bytes = if skipped {
-            bytes.iter().position(|&byte| byte == b'\n').map_or(&[][..], |index| &bytes[index + 1..])
-        } else {
-            &bytes
-        };
-        let mut prompt = latest_list_prompt(bytes, cli, parent);
         if prompt.is_empty() {
-            // Tool output can push the previous prompt out of the bounded tail.
             if let Some(cached) = cached.filter(|cached| stamp.0 >= cached.stamp.0) {
                 prompt.clone_from(&cached.prompt);
             }
@@ -618,6 +897,10 @@ impl ListPrompts {
         });
         prompt
     }
+}
+
+fn normalize_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn rows(
@@ -631,28 +914,61 @@ fn rows(
     force: bool,
 ) -> Vec<Row> {
     let previous: HashMap<_, _> = previous.iter().map(|row| (row.id.as_str(), row)).collect();
-    let mut result: Vec<_> = records
+    let visible_records: Vec<_> = records
         .values()
-        .filter(|record| !record.is_archived)
+        .filter(|record| {
+            let key = format!("{PREFIX}{}", record.session_id);
+            let open_in_desktop = desktops
+                .iter()
+                .any(|desktop| desktop.conversation.as_deref() == Some(&key));
+            !record.is_archived && (!record.is_btw_side_chat() || open_in_desktop)
+        })
+        .collect();
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    for record in &visible_records {
+        let norm = normalize_title(&record.title);
+        if !norm.is_empty() {
+            *title_counts.entry(norm).or_insert(0) += 1;
+        }
+    }
+    let mut result: Vec<_> = visible_records
+        .into_iter()
         .map(|record| {
             let key = format!("{PREFIX}{}", record.session_id);
             let desktop = desktops
                 .iter()
                 .find(|desktop| desktop.conversation.as_deref() == Some(&key));
+            let norm_title = normalize_title(&record.title);
+            let is_unique_title = !norm_title.is_empty() && title_counts.get(&norm_title) == Some(&1);
+            let sidebar_waiting = is_unique_title
+                && desktops.iter().any(|d| {
+                    d.sidebar_waiting
+                        .iter()
+                        .any(|title| normalize_title(title) == norm_title)
+                });
+            let sidebar_running = is_unique_title
+                && desktops.iter().any(|d| {
+                    d.sidebar_running
+                        .iter()
+                        .any(|title| normalize_title(title) == norm_title)
+                });
             let failure = record.failure_at();
             let state = match desktop {
                 Some(d) if d.waiting => "Waiting",
+                _ if sidebar_waiting => "Waiting",
                 Some(d) if d.running => "Busy",
+                _ if sidebar_running => "Busy",
                 _ if failure.is_some() => "Failed",
+                Some(d) if d.speed_running && record.has_pending_turn() => "Busy",
                 _ if record.has_pending_turn() => "Unknown",
                 _ if record.completed_turns.unwrap_or(0) > 0 => "Done",
                 _ => "Unknown",
             };
-            let (disk_bytes, prompt) = paths.get(&record.cli_session_id)
-                .and_then(|path| Some((path, fs::metadata(path).ok()?)))
-                .map(|(path, metadata)| (
+            let (disk_bytes, prompt) = record.transcript(paths)
+                .and_then(|(cli, path)| Some((cli, path, fs::metadata(path).ok()?)))
+                .map(|(cli, path, metadata)| (
                     Some(metadata.len()),
-                    prompts.get(path, &metadata, &record.cli_session_id, record.parent_cli(records), force),
+                    prompts.get(path, &metadata, cli, record.parent_cli(records), force),
                 )).unwrap_or_default();
             let last_at = (record.last_activity_at > 0.).then_some(record.last_activity_at / 1000.);
             let project = Path::new(&record.cwd)
@@ -791,22 +1107,11 @@ unsafe fn current(ui: &IUIAutomation, root: &IUIAutomationElement) -> Option<(St
 struct DesktopQueries {
     documents: CachedElements,
     buttons: CachedElements,
-    header: Vec<CachedElements>,
     quota_panel: Option<(IUIAutomationCondition, CachedElements)>,
 }
 
 impl DesktopQueries {
     unsafe fn new(ui: &IUIAutomation) -> Result<Self> {
-        let kinds = [UIA_ButtonControlTypeId, UIA_HyperlinkControlTypeId,
-            UIA_TabItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_EditControlTypeId,
-            UIA_ComboBoxControlTypeId];
-        let properties = [UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId];
-        let header = match CachedElements::new(ui, &kinds, &properties) {
-            Ok(combined) => vec![combined],
-            Err(_) => kinds.iter().filter_map(|kind| {
-                CachedElements::new(ui, std::slice::from_ref(kind), &properties).ok()
-            }).collect(),
-        };
         let quota_panel = (|| -> Result<_> {
             let name = VARIANT::from(BSTR::from("Usage limits"));
             let named = ui.CreatePropertyCondition(UIA_NamePropertyId, &name)?;
@@ -819,10 +1124,9 @@ impl DesktopQueries {
             documents: CachedElements::new(ui, &[UIA_DocumentControlTypeId],
                 &[UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId])
                 .context("Claude document properties")?,
-            buttons: CachedElements::new(ui, &[UIA_ButtonControlTypeId],
+            buttons: CachedElements::new(ui, &[UIA_ButtonControlTypeId, UIA_HyperlinkControlTypeId],
                 &[UIA_NamePropertyId, UIA_IsOffscreenPropertyId, UIA_ExpandCollapseExpandCollapseStatePropertyId])
                 .context("Claude button properties")?,
-            header,
             quota_panel,
         })
     }
@@ -846,6 +1150,9 @@ impl DesktopQueries {
 unsafe fn window_snapshot(hwnd: isize, previous: Option<&Desktop>) -> Desktop {
     let mut result = Desktop { hwnd, ..Default::default() };
     if !crate::host::shown(hwnd) {
+        if let Some(previous) = previous {
+            retain_native_usage(&mut result.usage, &previous.usage, crate::now() as i64);
+        }
         return result;
     }
     if let Some(frame) = crate::host::bounds(hwnd) {
@@ -859,11 +1166,11 @@ unsafe fn window_snapshot(hwnd: isize, previous: Option<&Desktop>) -> Desktop {
 unsafe fn desktop(
     ui: &IUIAutomation,
     queries: Option<&DesktopQueries>,
-    hwnd: isize,
+    mut desktop: Desktop,
     previous: Option<&Desktop>,
     refresh_slot: bool,
 ) -> Desktop {
-    let mut desktop = window_snapshot(hwnd, previous);
+    let hwnd = desktop.hwnd;
     let window = HWND(hwnd as *mut _);
     if desktop.header_width <= 0 {
         return desktop;
@@ -871,12 +1178,6 @@ unsafe fn desktop(
     let Ok(root) = ui.ElementFromHandle(window) else {
         return desktop;
     };
-    if let Some(frame) = crate::host::bounds(hwnd) {
-        let scale = GetDpiForWindow(window).max(96) as f32 / 96.;
-        if let Some(queries) = queries.filter(|_| refresh_slot || previous.is_none_or(|before| before.header_width != desktop.header_width)) {
-            desktop.slot = claude_titlebar(&queries.header, &root, frame, scale, desktop.header_width).ok().or(desktop.slot);
-        }
-    }
     let Some(queries) = queries else {
         if let Some((id, label)) = current(ui, &root) {
             desktop.conversation = Some(format!("{PREFIX}{id}"));
@@ -914,7 +1215,7 @@ unsafe fn desktop(
                 .filter(|speed| speed.len() <= 32 && speed.contains(" / "))
             {
                 desktop.speed = Some(format!("{} t/s", speed.replace(" / ", "/")));
-                desktop.running = name.ends_with(" · running");
+                desktop.speed_running = name.ends_with(" · running");
             }
             if let Some(total) = name
                 .strip_prefix("This session: ")
@@ -927,22 +1228,35 @@ unsafe fn desktop(
         desktop.conversation = Some(format!("{PREFIX}{id}"));
         desktop.label = label;
     }
+    let title_changed = previous.is_none_or(|old| old.conversation != desktop.conversation || old.label != desktop.label);
+    if refresh_slot || title_changed || desktop.slot.is_none() {
+        if let Some(frame) = crate::host::bounds(hwnd) {
+            let scale = GetDpiForWindow(window).max(96) as f64 / 96.;
+            if let Ok(slot) = claude_titlebar(ui, &root, frame, scale, desktop.header_width) {
+                desktop.slot = Some(slot);
+            } else if title_changed {
+                desktop.slot = None;
+            }
+        }
+    }
     let at = crate::now() as i64;
     let mut badge = None;
     let mut quota_open = false;
     if let Ok(buttons) = queries.buttons.find(&root) {
-        let running = format!("{} Running", desktop.label);
-        let waiting = format!("{} Waiting for input", desktop.label);
         for button in buttons {
             let Ok(name) = button.CachedName().map(|name| name.to_string()) else {
                 continue;
             };
-            if !desktop.label.is_empty() {
-                desktop.running |= name == running
-                    || (name.starts_with(&desktop.label)
-                        && name.contains(" Forked from ")
-                        && name.ends_with(" Running"));
-                desktop.waiting |= name == waiting;
+            let (running, waiting) = session_status_flags(&name, &desktop.label);
+            desktop.running |= running;
+            desktop.waiting |= waiting;
+            if let Some((base, s_running, s_waiting)) = sidebar_session_status(&name) {
+                if s_running && !desktop.sidebar_running.iter().any(|item| item == base) {
+                    desktop.sidebar_running.push(base.to_owned());
+                }
+                if s_waiting && !desktop.sidebar_waiting.iter().any(|item| item == base) {
+                    desktop.sidebar_waiting.push(base.to_owned());
+                }
             }
             if (name == "Usage" || name.starts_with("Usage: "))
                 && button.CachedIsOffscreen().is_ok_and(|offscreen| !offscreen.as_bool())
@@ -969,20 +1283,10 @@ unsafe fn desktop(
 }
 
 unsafe fn claude_titlebar(
-    queries: &[CachedElements], root: &IUIAutomationElement, frame: [i32; 4], scale: f32, width: i32,
+    ui: &IUIAutomation, root: &IUIAutomationElement, frame: [i32; 4], scale: f64, width: i32,
 ) -> Result<[i32; 4]> {
-    // Claude embeds the session chrome in a second document beneath the desktop shell.
-    // Inspect the actual interactive elements in the header band across both documents.
-    let mut occupied = Vec::new();
-    for element in queries.iter().filter_map(|query| query.find(root).ok()).flatten() {
-        let Ok(rect) = element.CachedBoundingRectangle() else { continue; };
-        let relative = |px: i32, origin: i32| ((px-origin) as f32/scale).round() as i32;
-        let top = relative(rect.top, frame[1]);
-        let bottom = relative(rect.bottom, frame[1]);
-        if !(0..37).contains(&top) || bottom > 40 || bottom <= top || rect.right <= rect.left { continue; }
-        if !element.CachedIsOffscreen().is_ok_and(|flag| !flag.as_bool()) { continue; }
-        occupied.push([relative(rect.left, frame[0]),top,relative(rect.right,frame[0]),bottom]);
-    }
+    // The Claude Code header lives inside a second desktop document.
+    let mut occupied = crate::host::header_controls(ui, root, frame, scale, [1, 37], 2)?;
     ensure!(!occupied.is_empty(), "Claude window header is not ready");
     occupied.push([width.saturating_sub(144), 0, width, 36]);
     let mut slot = crate::host::titlebar_slot(width, &occupied);
@@ -1084,16 +1388,18 @@ pub fn start(state: &State, stop: &Stop) -> Option<thread::JoinHandle<()>> {
                     .into_iter()
                     .map(|hwnd| {
                         let before = last.desktops.iter().find(|previous| previous.hwnd == hwnd);
+                        let snapshot = unsafe { window_snapshot(hwnd, before) };
                         if let Some(cached) = before.filter(|cached| {
                             hwnd != foreground && !refresh_background && !cached.running && !cached.waiting
-                                && cached.header_width > 0 && unsafe { crate::host::shown(hwnd) }
+                                && cached.sidebar_running.is_empty() && cached.sidebar_waiting.is_empty()
+                                && snapshot.slot.is_some() && cached.header_width == snapshot.header_width
                         }) {
                             return cached.clone();
                         }
                         unsafe {
                             match automation.ui.as_ref() {
-                                Some(ui) => desktop(ui, automation.queries.as_ref(), hwnd, before, refresh_slot || refresh_background),
-                                None => window_snapshot(hwnd, before),
+                                Some(ui) => desktop(ui, automation.queries.as_ref(), snapshot, before, refresh_slot || refresh_background),
+                                None => snapshot,
                             }
                         }
                     })
@@ -1160,7 +1466,15 @@ pub fn start(state: &State, stop: &Stop) -> Option<thread::JoinHandle<()>> {
                         last = next;
                     }
                 }
-                thread::sleep(Duration::from_secs(if detected && enabled { 2 } else { 4 }));
+                let sleep_slices = if detected && enabled { 20 } else { 40 };
+                for _ in 0..sleep_slices {
+                    if stop.load(Ordering::Relaxed)
+                        || state.lock().unwrap().provider_list_refresh != last_refresh
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
         })
         .ok()
@@ -1200,30 +1514,175 @@ unsafe fn show_code_sidebar(ui: &IUIAutomation, root: &IUIAutomationElement) -> 
     Ok(())
 }
 
+fn session_base_matches(base: &str, title: &str) -> bool {
+    accessible_title_matches(base, title)
+        || base
+            .split_once(" Forked from ")
+            .is_some_and(|(head, _)| accessible_title_matches(head, title))
+}
+
+const STATUS_SUFFIXES: &[&str] = &[
+    " Running",
+    " Waiting for input",
+    " Waiting for approval",
+    " Needs approval",
+    " Needs attention",
+    " Unread response",
+];
+
+fn session_control_matches(name: &str, title: &str) -> bool {
+    if session_base_matches(name, title) {
+        return true;
+    }
+    let mut current = name;
+    while let Some(next) = STATUS_SUFFIXES
+        .iter()
+        .find_map(|suffix| current.strip_suffix(suffix))
+    {
+        if session_base_matches(next, title) {
+            return true;
+        }
+        current = next;
+    }
+    false
+}
+
+const WAITING_SUFFIXES: &[&str] = &[
+    " Waiting for input",
+    " Waiting for approval",
+    " Needs approval",
+    " Needs attention",
+];
+
+fn sidebar_session_status(name: &str) -> Option<(&str, bool, bool)> {
+    let name = name.strip_suffix(" Unread response").unwrap_or(name);
+    let (raw_base, running, waiting) = if let Some(base) = name.strip_suffix(" Running") {
+        (base, true, false)
+    } else if let Some(base) = WAITING_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+    {
+        (base, false, true)
+    } else {
+        return None;
+    };
+    let base = raw_base
+        .split_once(" Forked from ")
+        .map_or(raw_base, |(head, _)| head)
+        .trim();
+    (!base.is_empty()).then_some((base, running, waiting))
+}
+
+fn session_status_flags(name: &str, label: &str) -> (bool, bool) {
+    if label.is_empty() {
+        return (false, false);
+    }
+    let name = name.strip_suffix(" Unread response").unwrap_or(name);
+    if let Some(base) = name.strip_suffix(" Running") {
+        (session_base_matches(base, label), false)
+    } else if let Some(base) = WAITING_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+    {
+        (false, session_base_matches(base, label))
+    } else {
+        (false, false)
+    }
+}
+
+fn project_group_match_rank(name: &str, target: &Path) -> Option<(bool, usize)> {
+    if let Some((_, folder)) = name.rsplit_once(" · ") {
+        let folder = Path::new(folder);
+        if folder.is_absolute() && target.starts_with(folder) {
+            return Some((true, folder.components().count()));
+        }
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    target
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|part| part.to_str())
+                .is_some_and(|part| part.eq_ignore_ascii_case(trimmed))
+        })
+        .map(|ancestor| (false, ancestor.components().count()))
+}
+
+unsafe fn expand_control(button: &IUIAutomationElement) -> Result<()> {
+    if let Ok(pattern) =
+        button.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    {
+        pattern.Expand()?;
+        return Ok(());
+    }
+    invoke(button)
+}
+
+fn is_external_hyperlink_value(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+const RENAME_MENU_NAMES: &[&str] = &[
+    "Rename",
+    "重命名",
+    "重新命名",
+    "Umbenennen",
+    "Renommer",
+    "Renombrar",
+    "Cambiar nombre",
+    "Rinomina",
+    "Mudar o nome",
+    "名前を変更",
+    "이름 변경",
+    "Ganti nama",
+    "नाम बदलें",
+];
+
+fn is_rename_menu_item(name: &str) -> bool {
+    RENAME_MENU_NAMES.contains(&name.trim())
+}
+
+fn is_nested_sessions_toggle(name: &str) -> bool {
+    name.starts_with("Show nested sessions ") || name.starts_with("Hide nested sessions ")
+}
+
 unsafe fn session_buttons(
     ui: &IUIAutomation,
     root: &IUIAutomationElement,
     title: &str,
 ) -> Result<Vec<IUIAutomationElement>> {
-    Ok(elements(ui, root, UIA_ButtonControlTypeId)?
-        .filter(|button| {
-            button.CurrentName().is_ok_and(|name| {
-                let name = name.to_string();
-                accessible_title_matches(&name, title)
-                    || name
-                        .strip_suffix(" Running")
-                        .is_some_and(|name| accessible_title_matches(name, title))
-                    || name
-                        .strip_suffix(" Waiting for input")
-                        .is_some_and(|name| accessible_title_matches(name, title))
-                    || name
-                        .split_once(" Forked from ")
-                        .is_some_and(|(name, _)| accessible_title_matches(name, title))
-            }) && button
-                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
-                .is_ok()
-        })
-        .collect())
+    let mut matches = Vec::new();
+    for role in [UIA_HyperlinkControlTypeId, UIA_ButtonControlTypeId] {
+        for control in elements(ui, root, role)? {
+            if role == UIA_HyperlinkControlTypeId
+                && control
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok()
+                    .and_then(|value| value.CurrentValue().ok())
+                    .is_some_and(|value| is_external_hyperlink_value(&value.to_string()))
+            {
+                continue;
+            }
+            let name_matches = control
+                .CurrentName()
+                .is_ok_and(|name| session_control_matches(&name.to_string(), title));
+            if name_matches
+                && control
+                    .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                    .is_ok()
+                && control
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .is_ok()
+            {
+                matches.push(control);
+            }
+        }
+    }
+    Ok(matches)
 }
 
 unsafe fn expand_session_project(
@@ -1237,36 +1696,339 @@ unsafe fn expand_session_project(
     }
     let mut collapsed = Vec::new();
     for button in elements(ui, root, UIA_ButtonControlTypeId)? {
+        if !button
+            .CurrentIsOffscreen()
+            .is_ok_and(|value| !value.as_bool())
+        {
+            continue;
+        }
+        let expanded = button
+            .GetCurrentPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
+            .ok()
+            .and_then(|state| i32::try_from(&state).ok());
+        if expanded != Some(ExpandCollapseState_Collapsed.0) {
+            continue;
+        }
         let Ok(name) = button.CurrentName().map(|v| v.to_string()) else {
             continue;
         };
-        let Some((_, folder)) = name.rsplit_once(" · ") else {
-            continue;
-        };
-        let folder = Path::new(folder);
-        if folder.is_absolute()
-            && target.starts_with(folder)
-            && button
-                .CurrentIsOffscreen()
-                .is_ok_and(|value| !value.as_bool())
-        {
-            collapsed.push((folder.components().count(), button));
+        if let Some(rank) = project_group_match_rank(&name, target) {
+            collapsed.push((rank, button));
         }
     }
-    collapsed.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-    if let Some((depth, button)) = collapsed.first() {
-        if collapsed.get(1).is_none_or(|(other, _)| other != depth) {
-            let expanded = button
-                .GetCurrentPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
-                .ok()
-                .and_then(|state| i32::try_from(&state).ok());
-            if expanded == Some(ExpandCollapseState_Collapsed.0) {
-                invoke(button)?;
-                thread::sleep(Duration::from_millis(220));
-            }
+    collapsed.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    if let Some((rank, button)) = collapsed.first() {
+        if collapsed.get(1).is_none_or(|(other, _)| other != rank) {
+            expand_control(button)?;
+            thread::sleep(Duration::from_millis(220));
         }
     }
     Ok(())
+}
+
+unsafe fn expand_nested_parent(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    parent_title: &str,
+) -> Result<()> {
+    let mut matches = Vec::new();
+    for button in elements(ui, root, UIA_ButtonControlTypeId)? {
+        if !button
+            .CurrentIsOffscreen()
+            .is_ok_and(|value| !value.as_bool())
+        {
+            continue;
+        }
+        let expanded = button
+            .GetCurrentPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
+            .ok()
+            .and_then(|state| i32::try_from(&state).ok());
+        if expanded != Some(ExpandCollapseState_Collapsed.0) {
+            continue;
+        }
+        let matched = button.CurrentName().is_ok_and(|name| {
+            name.to_string()
+                .strip_prefix("Show nested sessions ")
+                .is_some_and(|rest| accessible_title_matches(rest, parent_title))
+        });
+        if matched {
+            matches.push(button);
+        }
+    }
+    if let [button] = matches.as_slice() {
+        expand_control(button)?;
+        thread::sleep(Duration::from_millis(220));
+    }
+    Ok(())
+}
+
+unsafe fn find_sidebar_session(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    session: &Session,
+    parent_title: Option<&str>,
+) -> Result<IUIAutomationElement> {
+    let mut siblings = session_buttons(ui, root, &session.title)?;
+    if siblings.is_empty() {
+        expand_session_project(ui, root, &session.cwd)?;
+        siblings = session_buttons(ui, root, &session.title)?;
+    }
+    if siblings.is_empty() {
+        if let Some(parent_title) = parent_title {
+            expand_nested_parent(ui, root, parent_title)?;
+            siblings = session_buttons(ui, root, &session.title)?;
+        }
+    }
+    ensure!(
+        siblings.len() == 1,
+        "Show the Claude Code sidebar and expand the session group, then try again"
+    );
+    Ok(siblings.remove(0))
+}
+
+unsafe fn row_more_options_button(
+    ui: &IUIAutomation,
+    link: &IUIAutomationElement,
+) -> Result<IUIAutomationElement> {
+    let walker = ui.ControlViewWalker()?;
+    let row = walker.GetParentElement(link)?;
+    let mut matches = Vec::new();
+    let mut next = walker.GetFirstChildElement(&row).ok();
+    while let Some(child) = next {
+        let is_menu_button = child.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
+            && child
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .is_ok()
+            && !child
+                .CurrentName()
+                .is_ok_and(|name| is_nested_sessions_toggle(&name.to_string()));
+        if is_menu_button {
+            matches.push(child.clone());
+        }
+        next = walker.GetNextSiblingElement(&child).ok();
+    }
+    ensure!(matches.len() == 1, "Claude Desktop session menu unavailable");
+    Ok(matches.remove(0))
+}
+
+fn key_lparam(scan_code: u32, key_up: bool) -> LPARAM {
+    let flags = 1u32 | (scan_code << 16) | if key_up { (1 << 30) | (1 << 31) } else { 0 };
+    LPARAM(flags as isize)
+}
+
+unsafe fn post_key(hwnd: HWND, key: VIRTUAL_KEY) -> Result<()> {
+    let scan = match key {
+        VK_RETURN => 0x1C,
+        VK_ESCAPE => 0x01,
+        _ => MapVirtualKeyW(key.0 as u32, MAPVK_VK_TO_VSC),
+    };
+    PostMessageW(hwnd, WM_KEYDOWN, WPARAM(key.0 as usize), key_lparam(scan, false))?;
+    PostMessageW(hwnd, WM_KEYUP, WPARAM(key.0 as usize), key_lparam(scan, true))?;
+    Ok(())
+}
+
+unsafe fn non_topmost_prev_window(hwnd: HWND, skip: HWND) -> Option<HWND> {
+    let mut cur = hwnd;
+    for _ in 0..256 {
+        let prev = GetWindow(cur, GW_HWNDPREV).ok()?;
+        if prev.is_invalid() || prev == cur {
+            return None;
+        }
+        cur = prev;
+        if cur == skip || !IsWindowVisible(cur).as_bool() {
+            continue;
+        }
+        if GetWindow(cur, GW_OWNER).ok() == Some(hwnd) {
+            continue;
+        }
+        let ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) == 0 {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+struct RestoreWindowGuard {
+    claude: HWND,
+    claude_prev_above: Option<HWND>,
+    prev_fg: HWND,
+    restored: bool,
+}
+
+impl RestoreWindowGuard {
+    unsafe fn capture(claude: HWND) -> Self {
+        let prev_fg = GetForegroundWindow();
+        let claude_prev_above = non_topmost_prev_window(claude, prev_fg);
+        Self {
+            claude,
+            claude_prev_above,
+            prev_fg,
+            restored: false,
+        }
+    }
+
+    unsafe fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        if let Some(after) = self.claude_prev_above {
+            if IsWindow(after).as_bool() {
+                let _ = SetWindowPos(
+                    self.claude,
+                    after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if !self.prev_fg.is_invalid() && self.prev_fg != self.claude {
+            crate::host::restore_foreground(self.prev_fg);
+        }
+    }
+}
+
+impl Drop for RestoreWindowGuard {
+    fn drop(&mut self) {
+        unsafe { self.restore() };
+    }
+}
+
+unsafe fn wait_rename_menu_item(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> Result<IUIAutomationElement> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut matches: Vec<_> = elements(ui, root, UIA_MenuItemControlTypeId)?
+            .filter(|item| {
+                item.CurrentIsOffscreen().is_ok_and(|flag| !flag.as_bool())
+                    && item
+                        .CurrentName()
+                        .is_ok_and(|name| is_rename_menu_item(&name.to_string()))
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches.remove(0));
+        }
+        ensure!(
+            matches.is_empty(),
+            "Claude Desktop returned multiple Rename menu items"
+        );
+        if Instant::now() >= deadline {
+            bail!("Claude Desktop did not show the Rename menu item");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+unsafe fn matching_rename_edit(
+    ui: &IUIAutomation,
+    scope: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+    expected_title: &str,
+    check_root_fallback: bool,
+) -> Option<(IUIAutomationElement, IUIAutomationValuePattern, String)> {
+    let matches_editor = |editor: IUIAutomationElement| {
+        if editor.CurrentControlType().ok() != Some(UIA_EditControlTypeId) {
+            return None;
+        }
+        let value = editor
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()?;
+        if value.CurrentIsReadOnly().ok()?.as_bool() {
+            return None;
+        }
+        let original = value.CurrentValue().ok()?.to_string();
+        accessible_title_matches(&original, expected_title).then_some((editor, value, original))
+    };
+    if let Ok(focused) = ui.GetFocusedElement() {
+        if let Some(found) = matches_editor(focused) {
+            return Some(found);
+        }
+    }
+    if let Ok(edits) = elements(ui, scope, UIA_EditControlTypeId) {
+        for edit in edits {
+            if let Some(found) = matches_editor(edit) {
+                return Some(found);
+            }
+        }
+    }
+    if check_root_fallback {
+        if let Ok(edits) = elements(ui, root, UIA_EditControlTypeId) {
+            for edit in edits {
+                if let Some(found) = matches_editor(edit) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn commit_rename_editor(
+    ui: &IUIAutomation,
+    hwnd: HWND,
+    scope: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+    expected_title: &str,
+    icon: &str,
+    catalog: &Catalog,
+    check_root_fallback: bool,
+) -> Result<Option<String>> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        if let Some((_, value, original)) =
+            matching_rename_edit(ui, scope, root, expected_title, check_root_fallback)
+        {
+            let renamed = catalog.rename(&original, icon);
+            if renamed.is_empty() || renamed == original {
+                let _ = post_key(hwnd, VK_ESCAPE);
+                ensure!(!renamed.is_empty(), "Claude Desktop requires a title");
+                return Ok(None);
+            }
+            value.SetValue(&BSTR::from(renamed.as_str()))?;
+            thread::sleep(Duration::from_millis(60));
+            post_key(hwnd, VK_RETURN)?;
+            for _ in 0..7 {
+                thread::sleep(Duration::from_millis(50));
+                if matching_rename_edit(ui, scope, root, &renamed, check_root_fallback).is_none() {
+                    break;
+                }
+            }
+            return Ok(Some(renamed));
+        }
+        if Instant::now() >= deadline {
+            bail!("Claude Desktop did not open the expected title editor");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+unsafe fn select_claude_window(
+    ui: &IUIAutomation,
+    handles: &[isize],
+    native: &str,
+) -> Result<(HWND, IUIAutomationElement)> {
+    let mut choice = None;
+    for &handle in handles {
+        let hwnd = HWND(handle as *mut _);
+        let Ok(root) = ui.ElementFromHandle(hwnd) else {
+            continue;
+        };
+        if current(ui, &root).is_some_and(|(id, _)| id == native) {
+            choice = Some((hwnd, root));
+            break;
+        }
+        if choice.is_none() || hwnd == GetForegroundWindow() {
+            choice = Some((hwnd, root));
+        }
+    }
+    choice.context("Claude Desktop window unavailable")
 }
 
 unsafe fn navigate(
@@ -1274,6 +2036,7 @@ unsafe fn navigate(
     root: &IUIAutomationElement,
     native: &str,
     session: &Session,
+    parent_title: Option<&str>,
     unique_title: bool,
 ) -> Result<()> {
     if current(ui, root).is_some_and(|(id, _)| id == native) {
@@ -1281,16 +2044,8 @@ unsafe fn navigate(
     }
     ensure!(unique_title, "Claude has multiple local sessions with this title");
     show_code_sidebar(ui, root)?;
-    let mut siblings = session_buttons(ui, root, &session.title)?;
-    if siblings.is_empty() {
-        expand_session_project(ui, root, &session.cwd)?;
-        siblings = session_buttons(ui, root, &session.title)?;
-    }
-    ensure!(
-        siblings.len() == 1,
-        "Show the Claude Code sidebar and expand the session group, then try again"
-    );
-    invoke(&siblings[0])?;
+    let link = find_sidebar_session(ui, root, session, parent_title)?;
+    invoke(&link)?;
     for _ in 0..24 {
         if current(ui, root).is_some_and(|(id, _)| id == native) {
             return Ok(());
@@ -1308,7 +2063,12 @@ fn with_session<T>(
     let session = records
         .get(native)
         .context("Claude Desktop session unavailable")?;
-    let unique_title = !records.values().any(|other| !other.is_archived
+    let parent_title = session
+        .forked_from_session_id
+        .as_deref()
+        .and_then(|pid| records.get(pid))
+        .map(|parent| parent.title.as_str());
+    let unique_title = !records.values().any(|other| !other.is_archived && !other.is_btw_side_chat()
         && other.session_id != native && accessible_title_matches(&other.title, &session.title));
     ensure!(
         !session.title.trim().is_empty(),
@@ -1320,26 +2080,12 @@ fn with_session<T>(
         "Open Claude Desktop to navigate to this local session"
     );
     desktop_uia(|ui| unsafe {
-        let mut choice = None;
-        for handle in handles {
-            let hwnd = HWND(handle as *mut _);
-            let Ok(root) = ui.ElementFromHandle(hwnd) else {
-                continue;
-            };
-            if current(ui, &root).is_some_and(|(id, _)| id == native) {
-                choice = Some((hwnd, root));
-                break;
-            }
-            if choice.is_none() || hwnd == GetForegroundWindow() {
-                choice = Some((hwnd, root));
-            }
-        }
-        let (hwnd, root) = choice.context("Claude Desktop window unavailable")?;
+        let (hwnd, root) = select_claude_window(ui, &handles, native)?;
         ensure!(
             focus(hwnd),
             "Could not bring Claude Desktop to the foreground"
         );
-        navigate(ui, &root, native, session, unique_title)?;
+        navigate(ui, &root, native, session, parent_title, unique_title)?;
         work(ui, &root, hwnd)
     })
 }
@@ -1348,62 +2094,143 @@ pub fn open(native: &str) -> Result<()> {
     with_session(native, |_, _, _| Ok(()))
 }
 
-pub fn set_title_icon(native: &str, icon: &str, catalog: &Catalog) -> Result<()> {
-    with_session(native, |ui, root, hwnd| unsafe {
-        let (_, title) = current(ui, root).context("Claude Desktop title unavailable")?;
-        let renamed = catalog.rename(&title, icon);
-        if renamed == title {
-            return Ok(());
-        }
-        ensure!(!renamed.is_empty(), "Claude Desktop requires a title");
-        let buttons: Vec<_> = elements(ui, root, UIA_ButtonControlTypeId)?
-            .filter(|button| {
-                button.CurrentName().is_ok_and(|name| {
-                    name.to_string()
-                        .strip_suffix(", rename session")
-                        .is_some_and(|name| accessible_title_matches(name, &title))
-                }) && button
-                    .CurrentIsOffscreen()
-                    .is_ok_and(|flag| !flag.as_bool())
-            })
-            .collect();
-        ensure!(
-            buttons.len() == 1 && GetForegroundWindow() == hwnd,
-            "Claude Desktop title editor unavailable"
-        );
-        invoke(&buttons[0])?;
-        for _ in 0..20 {
-            ensure!(GetForegroundWindow() == hwnd, "Claude Desktop lost focus");
-            if let Ok(editor) = ui.GetFocusedElement() {
-                if let Ok(value) =
-                    editor.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+pub fn set_title_icon(native: &str, icon: &str, catalog: &Catalog) -> Result<String> {
+    let records = sessions(&stores());
+    let session = records
+        .get(native)
+        .context("Claude Desktop session unavailable")?;
+    let session_path = unique_session_file(native);
+    let parent_title = session
+        .forked_from_session_id
+        .as_deref()
+        .and_then(|pid| records.get(pid))
+        .map(|parent| parent.title.as_str());
+    let unique_title = !records.values().any(|other| {
+        !other.is_archived
+            && !other.is_btw_side_chat()
+            && other.session_id != native
+            && accessible_title_matches(&other.title, &session.title)
+    });
+    ensure!(
+        !session.title.trim().is_empty(),
+        "Claude Desktop has not titled this session yet"
+    );
+    let preview_renamed = catalog.rename(&session.title, icon);
+    ensure!(!preview_renamed.is_empty(), "Claude Desktop requires a title");
+    if preview_renamed == session.title {
+        return Ok(session.title.clone());
+    }
+    let handles = windows();
+    ensure!(
+        !handles.is_empty(),
+        "Open Claude Desktop to rename this local session"
+    );
+    desktop_uia(|ui| unsafe {
+        let (hwnd, root) = select_claude_window(ui, &handles, native)?;
+        let mut guard = RestoreWindowGuard::capture(hwnd);
+
+        let sidebar_target = if unique_title {
+            (|| -> Result<(IUIAutomationElement, IUIAutomationElement)> {
+                show_code_sidebar(ui, &root)?;
+                let link = find_sidebar_session(ui, &root, session, parent_title)?;
+                let row = ui.ControlViewWalker()?.GetParentElement(&link)?;
+                let more = row_more_options_button(ui, &link)?;
+                Ok((row, more))
+            })()
+        } else {
+            Err(anyhow::anyhow!(
+                "Claude has multiple local sessions with this title"
+            ))
+        };
+
+        if let Ok((row, more)) = sidebar_target {
+            if more.CurrentIsOffscreen().is_ok_and(|off| off.as_bool()) {
+                if let Ok(scroll) = more
+                    .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
                 {
-                    let exact = value
-                        .CurrentValue()
-                        .is_ok_and(|value| accessible_title_matches(&value.to_string(), &title));
-                    if editor.CurrentControlType().ok() == Some(UIA_EditControlTypeId)
-                        && exact
-                        && !value.CurrentIsReadOnly()?.as_bool()
-                    {
-                        let original = value.CurrentValue()?.to_string();
-                        let renamed = catalog.rename(&original, icon);
-                        value.SetValue(&BSTR::from(renamed.as_str()))?;
-                        desktop_keys(hwnd, &[VK_RETURN])?;
-                        for _ in 0..35 {
-                            if current(ui, root).is_some_and(|(id, title)| {
-                                id == native && accessible_title_matches(&title, &renamed)
-                            }) {
-                                return Ok(());
-                            }
-                            thread::sleep(Duration::from_millis(100));
-                        }
-                        bail!("Claude Desktop did not confirm the updated title");
-                    }
+                    let _ = scroll.ScrollIntoView();
+                    thread::sleep(Duration::from_millis(80));
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            let menu = more.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )?;
+            menu.Expand()?;
+            let open_rename = wait_rename_menu_item(ui, &root).and_then(|item| invoke(&item));
+            if let Err(error) = open_rename {
+                let _ = menu.Collapse();
+                return Err(error);
+            }
+            let Some(renamed) =
+                commit_rename_editor(ui, hwnd, &row, &root, &session.title, icon, catalog, true)?
+            else {
+                guard.restore();
+                return Ok(session.title.clone());
+            };
+            guard.restore();
+            for _ in 0..40 {
+                let confirmed = match session_path.as_deref() {
+                    Some(path) => read_session(native, path)
+                        .is_some_and(|updated| accessible_title_matches(&updated.title, &renamed)),
+                    None => session_buttons(ui, &root, &renamed)
+                        .is_ok_and(|buttons| !buttons.is_empty()),
+                };
+                if confirmed {
+                    return Ok(renamed);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            bail!("Claude Desktop did not confirm the updated title");
         }
-        bail!("Claude Desktop did not open the expected title editor")
+
+        let sidebar_err = sidebar_target.err().unwrap();
+        if let Some((_, active_title)) = current(ui, &root).filter(|(id, _)| id == native) {
+            let renamed = catalog.rename(&active_title, icon);
+            if renamed == active_title {
+                guard.restore();
+                return Ok(active_title);
+            }
+            ensure!(!renamed.is_empty(), "Claude Desktop requires a title");
+            let buttons: Vec<_> = elements(ui, &root, UIA_ButtonControlTypeId)?
+                .filter(|button| {
+                    button.CurrentName().is_ok_and(|name| {
+                        name.to_string()
+                            .strip_suffix(", rename session")
+                            .is_some_and(|name| accessible_title_matches(name, &active_title))
+                    }) && button
+                        .CurrentIsOffscreen()
+                        .is_ok_and(|flag| !flag.as_bool())
+                })
+                .collect();
+            ensure!(
+                buttons.len() == 1,
+                "Claude Desktop title editor unavailable"
+            );
+            invoke(&buttons[0])?;
+            let Some(renamed) =
+                commit_rename_editor(ui, hwnd, &root, &root, &active_title, icon, catalog, false)?
+            else {
+                guard.restore();
+                return Ok(active_title);
+            };
+            guard.restore();
+            for _ in 0..35 {
+                let ui_confirmed = current(ui, &root).is_some_and(|(id, title)| {
+                    id == native && accessible_title_matches(&title, &renamed)
+                });
+                let disk_confirmed = session_path
+                    .as_deref()
+                    .and_then(|path| read_session(native, path))
+                    .is_some_and(|updated| accessible_title_matches(&updated.title, &renamed));
+                if ui_confirmed || disk_confirmed {
+                    return Ok(renamed);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            bail!("Claude Desktop did not confirm the updated title");
+        }
+
+        Err(sidebar_err)
     })
 }
 
@@ -1455,6 +2282,42 @@ mod tests {
         assert_eq!(completed[0].state, "Done");
         assert_eq!(completed[0].activity.last_at, Some(125.));
         assert_eq!(completed[0].activity.last_kind, "completed");
+    }
+
+    #[test]
+    fn desktop_speed_cannot_keep_a_finished_session_busy() {
+        let mut record = Session {
+            session_id: "local_fixture".into(),
+            latest_user_frame_at: Some(110_000.),
+            last_turn_edge_at: 100_000.,
+            completed_turns: Some(4),
+            ..Default::default()
+        };
+        let mut desktop = Desktop {
+            conversation: Some("claude:local_fixture".into()),
+            speed_running: true,
+            ..Default::default()
+        };
+        let mut prompts = ListPrompts::default();
+        let mut status = |record: &Session, desktop: &Desktop| {
+            rows(
+                &HashMap::from([(record.session_id.clone(), record.clone())]),
+                &HashMap::new(), std::slice::from_ref(desktop), &[], &HashMap::new(),
+                0, &mut prompts, false,
+            ).remove(0).state
+        };
+        assert_eq!(status(&record, &desktop), "Busy");
+        record.last_turn_edge_at = 123_000.;
+        record.completed_turns = Some(5);
+        assert_eq!(status(&record, &desktop), "Done");
+        desktop.running = true;
+        assert_eq!(status(&record, &desktop), "Busy");
+        desktop.waiting = true;
+        assert_eq!(status(&record, &desktop), "Waiting");
+        desktop.waiting = false;
+        desktop.running = false;
+        record.error_at = Some(123_000.);
+        assert_eq!(status(&record, &desktop), "Failed");
     }
 
     #[test]
@@ -1575,7 +2438,7 @@ mod tests {
             for hwnd in windows().into_iter().filter(|&hwnd| crate::host::shown(hwnd)) {
                 let root = ui.ElementFromHandle(HWND(hwnd as *mut _))?;
                 if let Some((id, label)) = current(ui, &root) {
-                    let observed = desktop(ui, Some(&queries), hwnd, None, true);
+                    let observed = desktop(ui, Some(&queries), window_snapshot(hwnd, None), None, true);
                     ensure!(observed.conversation.as_deref() == Some(format!("{PREFIX}{id}").as_str())
                         && observed.label == label, "Cached Claude conversation differs from live properties");
                     ensure!(observed.slot.is_some(), "Cached Claude title bar could not be measured");
@@ -1608,6 +2471,261 @@ mod tests {
     #[ignore = "Opens a specified existing local session in the running Claude Desktop"]
     fn exact_navigation_smoke() -> Result<()> {
         open(&env::var("SESSION_BAR_CLAUDE_SMOKE_ID")?)
+    }
+
+    #[test]
+    fn session_control_matches_plain_status_and_forked_titles() {
+        assert!(session_control_matches("产品定义与接口规格", "产品定义与接口规格"));
+        assert!(session_control_matches("👞 lpddr2c控制器资源优化分析 Running", "👞 lpddr2c控制器资源优化分析"));
+        assert!(session_control_matches("Antigravity IP 突破口 Waiting for input", "Antigravity IP 突破口"));
+        assert!(session_control_matches(
+            "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图",
+            "🐍 SmartHUB原理图Haiku"
+        ));
+        assert!(session_control_matches(
+            "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图 Running",
+            "🐍 SmartHUB原理图Haiku"
+        ));
+        assert!(session_control_matches("Antigravity IP 突破口 Unread response", "Antigravity IP 突破口"));
+        assert!(session_control_matches("Antigravity IP 突破口 Waiting for approval", "Antigravity IP 突破口"));
+        assert!(session_control_matches("Job Running", "Job Running"));
+        assert!(session_control_matches(
+            "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图 Unread response",
+            "🐍 SmartHUB原理图Haiku"
+        ));
+        assert!(session_control_matches(
+            "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图 Waiting for input",
+            "🐍 SmartHUB原理图Haiku"
+        ));
+        let long = "现在针对 AirSync 类似的这种邮票孔模块 它是两边邮票孔 记得有的测试板可以通过两边用那种弹簧...";
+        assert!(session_control_matches(long, long));
+        assert!(!session_control_matches("More options for 产品定义与接口规格", "产品定义与接口规格"));
+        assert!(!session_control_matches("产品定义与接口规格, rename session", "产品定义与接口规格"));
+        assert!(!session_control_matches("产品定义与接口规格 Extra", "产品定义与接口规格"));
+    }
+
+    #[test]
+    fn session_status_flags_handles_normal_and_forked_running_or_waiting() {
+        assert_eq!(session_status_flags("Antigravity IP 突破口 Running", "Antigravity IP 突破口"), (true, false));
+        assert_eq!(session_status_flags("Antigravity IP 突破口 Waiting for input", "Antigravity IP 突破口"), (false, true));
+        assert_eq!(session_status_flags("Antigravity IP 突破口 Waiting for approval", "Antigravity IP 突破口"), (false, true));
+        assert_eq!(session_status_flags("Antigravity IP 突破口 Running Unread response", "Antigravity IP 突破口"), (true, false));
+        assert_eq!(
+            session_status_flags(
+                "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图 Running",
+                "🐍 SmartHUB原理图Haiku"
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            session_status_flags(
+                "🐍 SmartHUB原理图Haiku Forked from 👀 SmartHUB原理图 Waiting for input",
+                "🐍 SmartHUB原理图Haiku"
+            ),
+            (false, true)
+        );
+        assert_eq!(session_status_flags("Other Running", "Antigravity IP 突破口"), (false, false));
+        assert_eq!(session_status_flags(" Running", ""), (false, false));
+    }
+
+    #[test]
+    fn project_group_match_rank_supports_v18_full_path_and_v19_basename() {
+        let target = Path::new(r"D:\project\ongoing\FPGA\IP\pre-research\SR2X_QUAD");
+        let v18 = project_group_match_rank(r"SR2X_QUAD · D:\project\ongoing\FPGA\IP\pre-research\SR2X_QUAD", target);
+        let v19_deep = project_group_match_rank("SR2X_QUAD", target);
+        let v19_parent = project_group_match_rank("pre-research", target);
+        let v19_case = project_group_match_rank("sr2x_quad", target);
+        assert!(v18.is_some() && v19_deep.is_some() && v19_parent.is_some());
+        assert!(v18 > v19_deep);
+        assert!(v19_deep > v19_parent);
+        assert_eq!(v19_case, v19_deep);
+        assert_eq!(project_group_match_rank("workspace", target), None);
+        assert_eq!(project_group_match_rank("   ", target), None);
+    }
+
+    #[test]
+    fn sidebar_rename_menu_and_link_guards_match_expected_controls() {
+        assert!(is_rename_menu_item("Rename"));
+        assert!(is_rename_menu_item(" Rename "));
+        assert!(is_rename_menu_item("重命名"));
+        assert!(is_rename_menu_item("重新命名"));
+        assert!(is_rename_menu_item("Umbenennen"));
+        assert!(is_rename_menu_item("Renommer"));
+        assert!(is_rename_menu_item("名前を変更"));
+        assert!(!is_rename_menu_item("Archive"));
+        assert!(!is_rename_menu_item("Delete"));
+        assert!(!is_rename_menu_item("Rename session"));
+
+        assert!(is_nested_sessions_toggle("Show nested sessions SmartHUB"));
+        assert!(is_nested_sessions_toggle("Hide nested sessions 👀 SmartHUB原理图"));
+        assert!(!is_nested_sessions_toggle("More options for 👀 SmartHUB原理图"));
+
+        assert!(!is_external_hyperlink_value(""));
+        assert!(!is_external_hyperlink_value("   "));
+        assert!(is_external_hyperlink_value("https://claude.ai/artifact/4APm9cvWnj3t12ArEsdL8i"));
+        assert!(is_external_hyperlink_value("https://github.com/armbian/linux-rockchip"));
+    }
+
+    #[test]
+    fn key_lparam_encodes_scan_code_and_transition_flags() {
+        assert_eq!(key_lparam(0x1C, false).0, 0x001C_0001isize);
+        assert_eq!(key_lparam(0x1C, true).0, 0xC01C_0001u32 as isize);
+        assert_eq!(key_lparam(0x01, false).0, 0x0001_0001isize);
+        assert_eq!(key_lparam(0x01, true).0, 0xC001_0001u32 as isize);
+    }
+
+    #[test]
+    fn message_and_clean_user_text_filter_v19_bloat_and_system_wrappers() {
+        let blob_user = serde_json::json!({
+            "type": "api-request-blob",
+            "message": {"role": "user", "content": "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n</system-reminder>"}
+        });
+        let blob_asst = serde_json::json!({
+            "type": "api-request-blob",
+            "message": {"role": "assistant", "content": "internal"}
+        });
+        let task_note = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": "<task-notification>done</task-notification>"}
+        });
+        let interrupted = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": "[Request interrupted by user for tool use]"}
+        });
+        let human_with_reminder = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\nforked context\n</system-reminder>"},
+                {"type": "text", "text": "做整机布局"}
+            ]}
+        });
+        let pasted = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "\n<pasted_content id=\"1f6e\">\n列出难样本\n</pasted_content id=\"1f6e\">\n"}
+        });
+        let reply_marker = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "<!-- reply 1 -->\n> old\n\n改一下这里"}
+        });
+        assert_eq!(message(&blob_user), None);
+        assert_eq!(message(&blob_asst), None);
+        assert_eq!(message(&task_note), None);
+        assert_eq!(message(&interrupted), None);
+        assert_eq!(message(&human_with_reminder), Some((true, "做整机布局".into())));
+        assert_eq!(message(&pasted), Some((true, "列出难样本".into())));
+        assert_eq!(message(&reply_marker), Some((true, "> old\n\n改一下这里".into())));
+        assert!(is_non_dialogue_prefix(br#"{"type":"data-flow-records","data":[]}"#));
+        assert!(is_non_dialogue_prefix(br#"{"type":"api-request-blob","message":{}}"#));
+        assert!(!is_non_dialogue_prefix(br#"{"type":"user","message":{}}"#));
+        assert!(!is_non_dialogue_prefix(br#"{"type":"assistant","message":{}}"#));
+        assert!(!is_non_dialogue_prefix(br#"{"type":"last-prompt","lastPrompt":"hi"}"#));
+        assert!(!is_non_dialogue_prefix(br#"{"sessionId":"child"}"#));
+    }
+
+    #[test]
+    fn reverse_scan_skips_oversized_data_flow_records_and_handles_last_prompt_and_forks() -> Result<()> {
+        let dir = env::temp_dir().join(format!("csb-claude-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("sample.jsonl");
+        let mut content = Vec::new();
+        // Parent turn
+        content.extend_from_slice(br#"{"type":"user","sessionId":"parent","origin":{"kind":"human"},"message":{"role":"user","content":"parent question"}}"#);
+        content.push(b'\n');
+        content.extend_from_slice(br#"{"type":"assistant","sessionId":"parent","message":{"role":"assistant","content":[{"type":"text","text":"parent answer"}]}}"#);
+        content.push(b'\n');
+        // Child turn
+        content.extend_from_slice(br#"{"type":"user","sessionId":"child","origin":{"kind":"human"},"message":{"role":"user","content":"child question"}}"#);
+        content.push(b'\n');
+        content.extend_from_slice(br#"{"type":"assistant","sessionId":"child","message":{"role":"assistant","content":[{"type":"text","text":"child answer"}]}}"#);
+        content.push(b'\n');
+        // Noise: api-request-blob + task-notification + >4MB data-flow-records
+        content.extend_from_slice(br#"{"type":"api-request-blob","sessionId":"child","message":{"role":"user","content":"<system-reminder>bad</system-reminder>"}}"#);
+        content.push(b'\n');
+        content.extend_from_slice(br#"{"type":"user","sessionId":"child","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>ignored</task-notification>"}}"#);
+        content.push(b'\n');
+        content.extend_from_slice(br#"{"type":"data-flow-records","blob":""#);
+        content.resize(content.len() + MAX_LINE_BYTES + 256 * 1024, b'x');
+        content.extend_from_slice(br#""}"#);
+        content.push(b'\n');
+        content.extend_from_slice(br#"{"type":"custom-title","customTitle":"t"}"#);
+        content.push(b'\n');
+        fs::write(&path, &content)?;
+
+        assert_eq!(scan_latest_list_prompt(&path, "child", Some("parent"))?, "child question");
+        assert_eq!(
+            preview(&path, "child", Some("parent"), false)?,
+            ("child question".into(), Preview::Text("child answer".into()))
+        );
+        // Forked child with no child turns inherits parent prompt & answer
+        assert_eq!(
+            preview(&path, "other-child", Some("parent"), false)?,
+            ("parent question".into(), Preview::Text("parent answer".into()))
+        );
+        // Append a pending child user message and verify Preview::Previous
+        let mut pending = content.clone();
+        pending.extend_from_slice(br#"{"type":"user","sessionId":"child","origin":{"kind":"human"},"message":{"role":"user","content":"follow up"}}"#);
+        pending.push(b'\n');
+        pending.extend_from_slice(br#"{"type":"last-prompt","sessionId":"child","lastPrompt":"follow up"}"#);
+        pending.push(b'\n');
+        fs::write(&path, &pending)?;
+        assert_eq!(scan_latest_list_prompt(&path, "child", Some("parent"))?, "follow up");
+        assert_eq!(
+            preview(&path, "child", Some("parent"), false)?,
+            ("follow up".into(), Preview::Previous("child answer".into()))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rows_hide_btw_side_chats_and_apply_unique_background_sidebar_status() {
+        let records = HashMap::from([
+            ("local_btw".into(), Session {
+                session_id: "local_btw".into(),
+                title: "Side chat".into(),
+                spawned_from: Some(SpawnedFrom { btw: true, side_session: true }),
+                completed_turns: Some(1),
+                ..Default::default()
+            }),
+            ("local_fork".into(), Session {
+                session_id: "local_fork".into(),
+                title: "Promoted fork".into(),
+                spawned_from: Some(SpawnedFrom { btw: false, side_session: true }),
+                completed_turns: Some(2),
+                ..Default::default()
+            }),
+            ("local_wait".into(), Session {
+                session_id: "local_wait".into(),
+                title: "Approval task".into(),
+                completed_turns: Some(1),
+                ..Default::default()
+            }),
+        ]);
+        let desktop = Desktop {
+            sidebar_running: vec!["Promoted fork".into()],
+            sidebar_waiting: vec!["Approval task".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            sidebar_session_status("Promoted fork Forked from Parent Running Unread response"),
+            Some(("Promoted fork", true, false))
+        );
+        assert_eq!(
+            sidebar_session_status("Approval task Waiting for approval"),
+            Some(("Approval task", false, true))
+        );
+        let mut prompts = ListPrompts::default();
+        let list = rows(&records, &HashMap::new(), &[desktop], &[], &HashMap::new(), 0, &mut prompts, false);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|row| row.id != "claude:local_btw"));
+        assert_eq!(list.iter().find(|r| r.id == "claude:local_fork").unwrap().state, "Busy");
+        assert_eq!(list.iter().find(|r| r.id == "claude:local_wait").unwrap().state, "Waiting");
     }
 
     #[test]

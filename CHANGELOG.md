@@ -1,5 +1,27 @@
 # 更新说明
 
+## 0.9.0 (2026-12-30)
+
+### 新增功能
+
+- Antigravity 支持单会话导出为 PDF、HTML、Markdown 或纯文本，保留完整对话与图片媒体。
+- Session Manager 新增 Antigravity 来源，支持按状态筛选与磁盘、耗时、Token 排序。
+- 正文搜索打开 Codex 或 Antigravity 会话时，自动定位并高亮命中的消息段落。
+- Codex Desktop 支持只读展示远程项目会话，与本地缓存和清理操作隔离。
+- Antigravity 支持本地实时 Token 速率展示，并优先从 Powertools 缓存读取额度。
+
+### Bug 修复
+
+- 修复 Antigravity 2.43 切换滚出可视区的会话时弹出并卡住搜索框的问题。
+- 修复 Claude Desktop v19 切换会话、原地改图标不切会话且不关闭悬浮列表，以及新格式日志解析。
+- 修复 Antigravity 重启后飞书回复误报不在线的问题，支持 sidecar 自动修复。
+- 修复未安装 Antigravity 时缺少 Node 运行时的问题，自动复用 Codex、Claude 或系统 Node。
+
+### 功能增强
+
+- 窄标题栏自动适配多端悬浮条与 Claude 额度显示，修改图标期间保持列表与焦点稳定。
+- 优化 Claude 后台运行/等待状态识别、隐藏 `/btw` 副对话过滤与 Codex 历史恢复匹配。
+
 ## 0.8.1 · 2026-11-30
 
 ### 新增功能

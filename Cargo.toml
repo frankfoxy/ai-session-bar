@@ -1,11 +1,13 @@
 [package]
 name = "codex-session-bar"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Native Windows companion for Codex Desktop"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 flate2 = "1"
 zstd = "0.13"
 notify = { version = "8.2", default-features = false }
@@ -25,10 +27,11 @@ windows = { version = "0.58", features = [
   "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem",
   "Win32_Networking_WinHttp", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_ToolHelp",
   "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
-  "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_Graphics_Gdi",
+  "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_Graphics_Gdi",
   "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Foundation_Numerics",
   "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
-  "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Globalization"
+  "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Globalization",
+  "Win32_System_Registry"
 ] }
 
 [profile.release]

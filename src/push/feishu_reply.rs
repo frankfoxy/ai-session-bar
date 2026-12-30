@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::windows::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -225,7 +225,8 @@ struct Listener {
 impl Listener {
     fn start(paths: &Paths, config: &Credentials) -> Result<Self> {
         let node = crate::desktop::find_node().context("Node.js not found")?;
-        let mut child = Command::new(node)
+        let mut child = node
+            .command()
             .args(["-e", include_str!("feishu_listener.cjs")])
             .current_dir(&paths.app)
             .env_remove("NODE_OPTIONS")

@@ -1,4 +1,4 @@
-//! Session Manager's native Codex deletion transport.
+//! Native Codex app-server transport for user-requested session operations.
 use crate::{Paths,Stop};
 use anyhow::{Context,Result};
 use serde_json::{json,Value};
@@ -28,6 +28,18 @@ impl Server {
  fn send(&mut self,v:Value)->Result<()>{serde_json::to_writer(&mut self.input,&v)?;self.input.write_all(b"\n")?;self.input.flush()?;Ok(())}
  fn request(&mut self,id:u64,method:&str,params:Value)->Result<Value>{self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;let until=Instant::now()+Duration::from_secs(if method=="thread/delete"{900}else{30});loop{let msg=self.replies.recv_timeout(until.saturating_duration_since(Instant::now())).context("Codex did not confirm the operation; its outcome is unknown")?;if msg["id"].as_u64()==Some(id){if let Some(error)=msg.get("error"){anyhow::bail!("{}",operation_error(error,crate::locale::chinese()));}return msg.get("result").cloned().context("Codex returned no operation result")}}}
 }
+/// Only called for an explicit icon selection. Do not resume a thread or
+/// acquire a rollout writer to change its name, even while it is running.
+pub(crate) fn set_icon_prefix(
+    paths: &Paths, exe: &Path, store: &crate::data::Store, id: &str, old: &str, name: &str,
+) -> Result<()> {
+    let mut server = Server::open(exe, &paths.home, &paths.runtime)?;
+    anyhow::ensure!(store.label(id)? == old, "Chat title changed. Please select the icon again.");
+    server.request(2, "thread/name/set", json!({"threadId":id, "name":name}))?;
+    anyhow::ensure!(store.label(id)? == name, "Codex did not save the new icon");
+    Ok(())
+}
+
 pub struct Deleter {server:Server,next:u64}
 impl Deleter {
  pub fn open(paths:&Paths,exe:&Path)->Result<Self>{Ok(Self{server:Server::open(exe,&paths.home,&paths.runtime)?,next:2})}

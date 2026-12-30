@@ -2,7 +2,7 @@
 
 在 Windows 上，用一个会话列表查找和切换 **Codex、Antigravity 和 Claude Desktop（Code）** 的本地对话。每个应用窗口的标题栏都有自己的悬浮条，可以直接看到当前会话、活动状态和剩余额度。
 
-**[下载 Windows x64 版](https://github.com/frankfoxy/ai-session-bar/releases/latest)** · [v0.8.1 更新说明](CHANGELOG.md) · [源码](https://github.com/frankfoxy/ai-session-bar/tree/v0.8.1)
+**[下载 Windows x64 版](https://github.com/frankfoxy/ai-session-bar/releases/latest)** · [v0.9.0 更新说明](CHANGELOG.md) · [源码](https://github.com/frankfoxy/ai-session-bar/tree/v0.9.0)
 
 ## 功能亮点
 

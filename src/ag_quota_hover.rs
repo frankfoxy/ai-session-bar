@@ -379,7 +379,36 @@ impl App {
             let y = LIST_TOP + (track - thumb) * scroll / max_scroll;
             p.fill(rect(CARD_WIDTH - 9., y, 3., thumb), 0x728b99, 1.5);
         }
-        let footer = if view.stale {
+        let format_stamp = |time: chrono::DateTime<chrono::Utc>| {
+            let local = time.with_timezone(&chrono::Local);
+            if local.date_naive() == chrono::Local::now().date_naive() {
+                local.format("%H:%M:%S").to_string()
+            } else {
+                local.format("%m-%d %H:%M").to_string()
+            }
+        };
+        let footer = if let Some(stamp) = (view.source
+            == crate::antigravity::quota::Source::PowertoolsCache
+            && view.error.is_none())
+        .then(|| {
+            view.checked_at
+                .and_then(|time| chrono::DateTime::from_timestamp(time as i64, 0))
+                .map(format_stamp)
+        })
+        .flatten()
+        {
+            if view.stale {
+                if zh {
+                    format!("Powertools 缓存（旧数据 {stamp}）")
+                } else {
+                    format!("Powertools cache (stale {stamp})")
+                }
+            } else if zh {
+                format!("Powertools 缓存（更新于 {stamp}）")
+            } else {
+                format!("Powertools cache (updated {stamp})")
+            }
+        } else if view.stale {
             if zh {
                 "额度更新失败 · 显示上次结果"
             } else {
@@ -397,8 +426,8 @@ impl App {
                 format!("{} · Updated {time}", view.source.label(zh))
             }
         } else if view.requires_bridge_auth() {
-            if zh { "安装 Antigravity CLI 后可自动读取额度" }
-            else { "Install Antigravity CLI for automatic quota updates" }
+            if zh { "需开启 Powertools 额度缓存以显示额度" }
+            else { "Enable Powertools quota cache to display quotas" }
             .into()
         } else if view.error.is_some() {
             if zh { "本地额度读取失败" } else { "Local quota read failed" }.into()

@@ -73,7 +73,7 @@ impl App {
     }
     /// Returns the maximum reply scroll offset; content is clipped to its pane.
     pub(super) unsafe fn draw_hover_card(&self,id:&str,scroll:f32)->f32 {
-        let p=&self.painter;let zh=crate::locale::chinese();let manager=self.popup_kind==Some(Popup::Repair);
+        let p=&self.painter;let zh=crate::locale::chinese();let manager=self.popup_kind==Some(Popup::Repair) && self.manager_provider==crate::provider::Provider::Codex;
         let entry=if manager{self.repair_service.view.lock().unwrap().rows.iter().find(|r|r.id==id).cloned()}else{None};
         let fallback=entry.as_ref().map(|e|crate::data::Row{id:e.id.clone(),label:e.title.clone(),disk_bytes:Some(e.bytes),state:if e.note=="running"||self.repair_activity.contains(id){"Busy".into()}else if matches!(e.last_status.as_str(),"completed"|"failed"|"interrupted"|"cancelled"|"canceled"){"Done".into()}else{"Unknown".into()},..Default::default()});
         let Some(row)=self.rows.iter().find(|r|r.id==id).or(fallback.as_ref())else{return 0.};let height=self.hover_card.height;let reply_bottom=height-14.;
@@ -114,7 +114,11 @@ impl App {
         p.label(&detail,rect(27.,47.,WIDTH-44.,22.),10.,MUTED,false);
         // The reply icon stays at the top right; the text uses the full pane.
         p.fill(rect(WIDTH-39.,REPLY_TOP,22.,22.),0x304e4a,5.);p.border(rect(WIDTH-35.,REPLY_TOP+4.,14.,10.),GREEN,3.);p.line(WIDTH-31.,REPLY_TOP+14.,WIDTH-33.,REPLY_TOP+17.,GREEN,1.);
-        let reply=self.card_reply(id);
+        let remote=row.remote_machine();
+        let reply=if let Some(machine)=remote {
+            if zh{format!("远程会话 · {machine} · 点击会话查看完整内容")}
+            else{format!("Remote chat · {machine} · Open in Codex to read the conversation")}
+        } else {self.card_reply(id)};
         let blocks=markdown::parse(&reply);let pane=reply_bottom-REPLY_TOP;let mut y=REPLY_TOP-scroll;
         p.target.PushAxisAlignedClip(&rect(14.,REPLY_TOP,WIDTH-62.,pane),D2D1_ANTIALIAS_MODE_ALIASED);
         if manager {
@@ -124,6 +128,25 @@ impl App {
                 p.label(&meta,rect(14.,y,WIDTH-70.,24.),10.,MUTED,false);y+=29.;
                 if e.issue {let note=crate::repair::note(&e.note,zh);p.label(note,rect(14.,y,WIDTH-70.,23.),10.,ORANGE,false);y+=25.;}
                 if !e.result.is_empty()&&!e.result.starts_with("cleaned:")&&!e.result.starts_with("reduced:")&&e.result!="repaired"&&e.result!="decompressed"{let msg=format!("{}: {}",if zh{"操作结果"}else{"Operation result"},e.result);if let Ok(layout)=p.layout(&msg,11.,false,WIDTH-72.,12000.,true,0){let _=layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);let mut m=DWRITE_TEXT_METRICS::default();let _=layout.GetMetrics(&mut m);if let Ok(brush)=p.brush(ORANGE){p.target.DrawTextLayout(D2D_POINT_2F{x:14.,y},&layout,&brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);}y+=m.height.max(18.)+6.;}}
+            }
+        }
+        if ag {
+            if let Some(m) = self.list_ag_metrics.get(id) {
+                let mut fields = Vec::new();
+                if let Some(tokens) = m.total_tokens {
+                    fields.push(format!("{} {tokens}", if zh { "累计 TOK" } else { "Total TOK" }));
+                }
+                if let Some(seconds) = m.model_seconds {
+                    fields.push(format!("{} {}", if zh { "模型耗时" } else { "Model time" }, data::duration(seconds)));
+                }
+                if let Some(rate) = m.average_tps {
+                    fields.push(format!("{} {rate:.1} t/s", if zh { "平均" } else { "Avg" }));
+                }
+                if row.disk_bytes.is_some() { fields.push(size.clone()); }
+                if !fields.is_empty() {
+                    p.label(&fields.join("  ·  "),rect(14.,y,WIDTH-50.,20.),10.,MUTED,false);
+                    y += 23.;
+                }
             }
         }
         let cached_prompt=self.reply_service.as_ref().and_then(|s|s.prompt(id));
@@ -139,7 +162,8 @@ impl App {
                 if short.len()<full.len() {short.push('…');}
                 short
             };
-            p.circle(20.,y+10.,3.,0x79bfe8);p.label(if zh{"最新提问"}else{"Latest prompt"},rect(29.,y,WIDTH-90.,21.),11.,0x9ed7f0,false);y+=23.;
+            let heading=match (remote.is_some(),zh){(true,true)=>"会话摘要",(true,false)=>"Chat summary",(_,true)=>"最新提问",_=>"Latest prompt"};
+            p.circle(20.,y+10.,3.,0x79bfe8);p.label(heading,rect(29.,y,WIDTH-90.,21.),11.,0x9ed7f0,false);y+=23.;
             if let Ok(layout)=p.layout(&prompt,12.,false,WIDTH-78.,12000.,true,0){let _=layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);let mut m=DWRITE_TEXT_METRICS::default();let _=layout.GetMetrics(&mut m);let h=m.height.max(18.)+12.;p.fill(rect(14.,y,WIDTH-62.,h),0x202d32,4.);if let Ok(brush)=p.brush(TEXT){p.target.DrawTextLayout(D2D_POINT_2F{x:21.,y:y+6.},&layout,&brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);}y+=h+8.;}
         }
         if manager || matches!(self.reply_service.as_ref().and_then(|s|s.peek(id)),Some(crate::replies::Preview::Text(_))) {

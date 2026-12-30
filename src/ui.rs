@@ -261,6 +261,9 @@ enum Hit {
     RepairScan,
     RepairFilter(usize),
     ManagerClearSearch,
+    ManagerProvider(Provider),
+    ManagerCopyId(String),
+    ManagerOpenAg(String),
     ManagerSelectAll,
     ManagerSelect(String),
     ManagerRow(String),
@@ -601,7 +604,7 @@ impl Painter {
             layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,size+3.,size)?;
             let normal = self.brush(MUTED)?;
             let highlight = self.brush(0xffd27f)?;
-            for (start, end) in body::match_ranges(text, query, exact) {
+            for (start, end) in body::preview_ranges(text, query, exact) {
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: text[..start].encode_utf16().count() as u32,
                     length: text[start..end].encode_utf16().count() as u32,
@@ -959,6 +962,7 @@ struct App {
     repair_service: crate::repair::Service,
     clean_modes: HashMap<String, bool>,
     clean_menu: Option<String>,
+    manager_provider: Provider,
     manager_query: String,
     manager_matcher: RefCell<crate::search::LabelSearch>,
     manager_selected: HashSet<String>,
@@ -998,6 +1002,7 @@ struct App {
     icon_panel: Option<IconPanel>,
     chat_menu: Option<ChatMenu>,
     chat_copy: Option<std::sync::mpsc::Receiver<std::result::Result<String,String>>>,
+    chat_export: Option<std::sync::mpsc::Receiver<std::result::Result<Option<String>,String>>>,
     copy_note: String,
     copy_note_until: Instant,
     shortcut_registered: bool,
@@ -1033,13 +1038,16 @@ struct App {
     source_filter: crate::antigravity::Filter,
     docked_host: isize,
     antigravity_revision: u64,
+    list_ag_metrics: Arc<HashMap<String, crate::antigravity::metrics::Presentation>>,
     claude_revision: u64,
-    claude_command: Option<std::sync::mpsc::Receiver<(bool, anyhow::Result<()>)>>,
+    claude_command: Option<std::sync::mpsc::Receiver<(bool, String, anyhow::Result<Option<String>>)>>,
+    popup_pinned_for_icon: bool,
     antigravity_navigation: Option<std::sync::mpsc::Receiver<(String, anyhow::Result<()>)>>,
     codex_navigation: Option<String>,
     antigravity_icon_update: Option<std::sync::mpsc::Receiver<(String, anyhow::Result<()>)>>,
     expanded_agents: HashSet<String>,
     recent_rows_at: f64,
+    remote_rows_at: f64,
     hits: Vec<Area>,
     popup_hits: Vec<Area>,
     pressed_recent: Option<String>,
@@ -1054,7 +1062,7 @@ struct App {
     index_due: Instant,
     body_state: body::Status,
     body_hits: HashSet<String>,
-    body_previews: HashMap<String, String>,
+    body_previews: HashMap<String, body::Preview>,
     body_only: HashSet<String>,
     custom_tags: tags::Custom,
     tag_filters: HashSet<String>,
@@ -1169,6 +1177,9 @@ fn tip_text(hit: &Hit, catalog: &Catalog) -> String {
         Hit::RepairFilter(4)=>"Orphan: unarchived chats with no project or tags",
         Hit::RepairFilter(_)=>"Filter session diagnostic results",
         Hit::ManagerClearSearch=>"Clear search",
+        Hit::ManagerProvider(p)=>p.label(),
+        Hit::ManagerOpenAg(_)=>"Open chat in Antigravity",
+        Hit::ManagerCopyId(_)=>"Copy chat ID",
         Hit::ManagerSelectAll=>"Select all chats in the current filter",
         Hit::ManagerSelect(_)=>"Select this chat",
         Hit::ManagerRow(_)=>"Chat details",
@@ -1332,7 +1343,7 @@ impl App {
             recent_sort: 0,
             repair_service: crate::repair::Service::new(paths.clone(),stop.clone()),
             clean_modes: HashMap::new(), clean_menu: None,
-            manager_query:String::new(),manager_matcher:RefCell::new(crate::search::LabelSearch::default()),manager_selected:HashSet::new(),manager_batch_io:false,manager_batch_menu:false,manager_delete_ids:Vec::new(),manager_delete_scroll:0,manager_delete_force:false,manager_delete_edit:HWND::default(),
+            manager_provider:Provider::Codex,manager_query:String::new(),manager_matcher:RefCell::new(crate::search::LabelSearch::default()),manager_selected:HashSet::new(),manager_batch_io:false,manager_batch_menu:false,manager_delete_ids:Vec::new(),manager_delete_scroll:0,manager_delete_force:false,manager_delete_edit:HWND::default(),
             repair_filter: 0, repair_return_recent: false, repair_sort: 0, repair_ascending: false, repair_revision: 0, repair_spinner_due:Instant::now(), repair_activity: HashSet::new(),
             paths,
             settings,
@@ -1357,6 +1368,7 @@ impl App {
             icon_panel: None,
             chat_menu: None,
             chat_copy: None,
+            chat_export: None,
             copy_note: String::new(),
             copy_note_until: Instant::now(),
             shortcut_registered: false,
@@ -1394,13 +1406,16 @@ impl App {
             source_filter: Default::default(),
             docked_host: 0,
             antigravity_revision: 0,
+            list_ag_metrics: Arc::default(),
             claude_revision: 0,
             claude_command: None,
+            popup_pinned_for_icon: false,
             antigravity_navigation: None,
             codex_navigation: None,
             antigravity_icon_update: None,
             expanded_agents: HashSet::new(),
             recent_rows_at: -1.,
+            remote_rows_at: -1.,
             hits: Vec::new(),
             popup_hits: Vec::new(),
             pressed_recent: None,
@@ -1692,7 +1707,8 @@ impl App {
         match self.active_provider(live) {
             Provider::Antigravity => self.ag_desktop(live).and_then(|desktop| desktop.conversation.clone()).unwrap_or_default(),
             Provider::Claude => self.claude_desktop(live).and_then(|desktop| desktop.conversation.clone()).unwrap_or_default(),
-            Provider::Codex => self.identity(live),
+            Provider::Codex => self.current_row(live).filter(|r|r.remote_machine().is_some())
+                .map(|r|r.id.clone()).unwrap_or_else(||self.identity(live)),
         }
     }
 
@@ -1727,8 +1743,9 @@ impl App {
             (count,false,tooltip)
         } else {
             let stale=live.recent.stale || now()-live.recent.loaded_at>self.settings.refresh.fallback_secs as f64+10.;
-            let count=live.recent.busy_count;
+            let count=live.codex_busy();
             let suffix=if stale {if zh{" · 数据可能已过期"}else{" · Stale data"}}
+                else if live.remote_codex.unavailable>0 {if zh{" · 部分远程主机暂不可用"}else{" · Some remote hosts are unavailable"}}
                 else if !live.recent.error.is_empty() {if zh{" · 部分会话状态暂不可用"}else{" · Some chat statuses are unavailable"}}
                 else {""};
             let status=crate::locale::text("Busy");
@@ -1738,7 +1755,7 @@ impl App {
 
     fn displayed_new_results(&self, live: &crate::Shared) -> usize {
         match self.active_provider(live) {
-            Provider::Codex => live.recent.new_result_count(),
+            Provider::Codex => live.recent.new_result_count()+live.remote_codex.rows.iter().filter(|r|r.newly_completed()).count(),
             Provider::Antigravity => live.antigravity.counts().2,
             Provider::Claude => live.claude.rows.iter().filter(|row| row.newly_completed()).count(),
         }
@@ -1757,11 +1774,12 @@ impl App {
     fn current_row<'a>(&self, live: &'a crate::Shared) -> Option<&'a Row> {
         let rows=if live.recent.all_rows.is_empty(){&live.recent.rows}else{&live.recent.all_rows};
         let id=self.identity(live);
-        if !id.is_empty() {return rows.iter().find(|row|row.id==id);}
+        let mut combined=rows.iter().chain(&live.remote_codex.rows);
+        if !id.is_empty() {return combined.find(|row|row.id==id);}
         if !live.auto_thread {return None;}
         let title=data::visible_chat_title(self.codex_label(live))?;
         let title=self.catalog.strip(&title).trim();
-        let mut matching=rows.iter().filter(|row|self.catalog.strip(&row.label).trim()==title);
+        let mut matching=combined.filter(|row|self.catalog.strip(&row.label).trim()==title);
         let row=matching.next()?;
         if matching.any(|other|other.id!=row.id){None}else{Some(row)}
     }
@@ -1795,8 +1813,14 @@ impl App {
         let label=data::visible_chat_title(self.codex_label(live)).filter(|_|live.auto_thread).unwrap_or_else(||"Untitled chat".into());
         Some((id,label))
     }
+    fn display_row<'a>(&self, live: &'a crate::Shared) -> Option<&'a Row> {
+        self.current_row(live).or_else(|| {
+            if !live.auto_thread || !self.identity(live).is_empty() {return None;}
+            live.recent.active_display_row(self.codex_label(live))
+        })
+    }
     fn bar_usage(&self, live: &crate::Shared)->(Option<u64>,Option<f64>,Option<f64>,bool) {
-        let current=self.current(live);let row=self.current_row(live);
+        let current=self.current(live);let row=self.display_row(live);
         if current.is_some() || row.is_some() || !self.identity(live).is_empty()
             || (live.auto_thread && data::visible_chat_title(self.codex_label(live)).is_some()) {
             let live_rate = match current {
@@ -1813,7 +1837,7 @@ impl App {
     fn bar_activity(&self, live: &crate::Shared) -> Option<(String,String)> {
         let provider = self.active_provider(live);
         let row = match provider {
-            Provider::Codex => self.current_row(live),
+            Provider::Codex => self.display_row(live),
             Provider::Antigravity => self.ag_desktop(live).and_then(|desktop| desktop.conversation.as_ref())
                 .and_then(|id| live.antigravity.rows.iter().find(|r| &r.id == id)),
             Provider::Claude => self.claude_row(live),
@@ -1859,6 +1883,8 @@ impl App {
             .flatten();
         let title = current
             .map(|s| self.catalog.strip(&s.label).to_string())
+            .or_else(|| self.current_row(live).and_then(|row|row.remote_machine()
+                .map(|host|format!("{} · {}",host.trim_start_matches("↗ "),self.catalog.strip(&row.label)))))
             .unwrap_or_else(|| {
                 if let Some(label) = &visible {
                     self.catalog.strip(label).into()
@@ -1870,12 +1896,17 @@ impl App {
             });
         let icon = current
             .map(|s| self.catalog.icon(&s.label))
-            .or_else(|| visible.as_ref().map(|s| self.catalog.icon(s)))
+            .or_else(|| visible.as_ref().map(|s| {
+                // Desktop may still expose the old prefix after a native rename.
+                // current_row uses the thread ID or a unique base title.
+                let label = self.current_row(live)
+                    .filter(|row| self.catalog.strip(&row.label) == self.catalog.strip(s))
+                    .map_or(s.as_str(), |row| row.label.as_str());
+                self.catalog.icon(label)
+            }))
             .unwrap_or_default();
         let stale = live.recent.stale || now() - live.recent.loaded_at > self.settings.refresh.fallback_secs as f64 + 10.;
-        let busy = live
-            .recent
-            .busy_count
+        let busy = live.codex_busy()
             .map(|n| {
                 format!(
                     "{} {n}{}",
@@ -1933,27 +1964,17 @@ impl App {
             Some(Popup::Repair) => return self.draw_repair(width,height),
             None => {
                 let provider=self.active_provider(&live);
-                if provider == Provider::Antigravity && width + 0.5 < self.measure_bar_with(&live) as f32 {
-                    self.draw_narrow_antigravity_bar(&live, width, &mut area);
+                if width + 0.5 < self.measure_bar_with(&live) as f32 {
+                    self.draw_narrow_provider_bar(provider, &live, width, &mut area);
                     return hits;
                 }
                 let (icon, title, busy, tok, speed) = self.bar_text(&live);
                 let current = self.current(&live);
                 let both=self.displays_both_providers(&live);
-                if provider == Provider::Claude && width + 0.5 < self.measure_bar_with(&live) as f32 {
-                    let badge = rect(3., 6., 22., 22.);
-                    p.source_badge(provider, badge, 14., SourceBadgeStyle::BarIcon);
-                    area(Hit::Title, rect(0., 0., width, 34.));
-                    if width >= 72. {
-                        let tw = (width - 60.).max(8.);
-                        p.label(&title, rect(31.,2.,tw,30.),11.,TEXT,false);
-                        area(Hit::Preferences,rect(width-25.,3.,24.,28.));
-                        p.settings_gear(width-20.,8.,0.8,MUTED);
-                    }
-                    return hits;
-                }
                 let mut x = 6.;
-                if self.current_icon_target(&live).is_some() {
+                if provider==Provider::Codex && self.current_row(&live).is_some_and(|r|r.remote_machine().is_some()) {
+                    if icon.is_empty(){p.label("↗",rect(x,3.,28.,28.),16.,0x92c8f3,true);}
+                } else if self.current_icon_target(&live).is_some() {
                     area(Hit::Icon, rect(x, 3., 28., 28.));
                     if icon.is_empty() {
                         p.border(rect(x+6.,10.,14.,14.),MUTED,4.);
@@ -2048,7 +2069,7 @@ impl App {
                         if !speed.is_empty() {
                             let w = p.width(&speed,11.) + 2.;
                             p.label(&speed,rect(x,2.,w,30.),11.,MUTED,false);
-                            area(Hit::Info(if zh {"实时输出词元/秒"} else {"Live output tokens/sec"}.into()),rect(x,2.,w,30.));
+                            area(Hit::Info(metrics.speed_tooltip(zh)),rect(x,2.,w,30.));
                             x += w + 8.;
                         }
                     }
@@ -2074,26 +2095,7 @@ impl App {
                             x += width + 8.;
                         }
                     }
-                    let quota = self.claude_quota(&live);
-                    use crate::antigravity::quota::Window;
-                    for (index, window) in [Window::FiveHours, Window::Weekly].into_iter().enumerate() {
-                        let period = window.label();
-                        let usage = quota.iter().find(|usage| usage.period == period);
-                        let remaining = usage.map(|usage| f64::from(usage.remaining) / 100.);
-                        let reset = usage.zip(window.seconds()).and_then(|(usage, seconds)| usage.reset_fraction(seconds));
-                        p.compact_quota_row(x, index, period, remaining, reset, usage.is_some_and(|usage| usage.stale));
-                        let detail = usage.map(|usage| {
-                            if usage.stale {
-                                format!("{} · {}", usage.detail, if crate::locale::chinese() {"上次读取"} else {"Last reported"})
-                            } else { usage.detail.clone() }
-                        }).unwrap_or_else(|| {
-                            if crate::locale::chinese() { format!("Claude Desktop 暂未提供 {period} 额度") }
-                            else { format!("Claude Desktop {period} quota unavailable") }
-                        });
-                        let row_height = ag_quota_hover::SUMMARY_ROW_HEIGHT;
-                        let y = ag_quota_hover::SUMMARY_ROW_TOP + index as f32 * row_height;
-                        area(Hit::Info(detail), rect(x, y, ag_quota_hover::SUMMARY_WIDTH, row_height));
-                    }
+                    self.draw_claude_quota(&live, x, &mut area);
                     x += ag_quota_hover::SUMMARY_WIDTH;
                 }
                 if provider==Provider::Codex {
@@ -3137,6 +3139,10 @@ impl App {
             match &self.hover {Some(Hit::Recent(id)|Hit::Fixed(id)|Hit::ManagerRow(id))=>Some(id.clone()),_=>self.hover_card.active_id()}
         }else{None};
         let Some(id)=id else {if let Some(service)=self.reply_service.as_mut(){service.inactive();}return;};
+        if live.remote_codex.rows.iter().any(|row|row.id==id){
+            if let Some(service)=self.reply_service.as_mut(){service.inactive();}
+            return;
+        }
         let service=self.reply_service.get_or_insert_with(||crate::replies::Service::new(self.paths.clone()));
         service.request(&id,live.refresh_events.generation());
         let revision=service.revision();
@@ -3210,11 +3216,26 @@ impl App {
         rows
     }
     unsafe fn draw_repair(&self,width:f32,height:f32)->Vec<Area>{
-        let p=&self.painter;let zh=crate::locale::chinese();let mut hits=Vec::new();let view=self.repair_service.view.lock().unwrap().clone();let locked=view.busy||view.batch_running;
+        let p=&self.painter;let zh=crate::locale::chinese();let mut hits=Vec::new();
+        let live=self.snapshot();
         p.label(if zh{"会话管理"}else{"Session Manager"},rect(18.,9.,350.,29.),14.,TEXT,false);
         p.fill(rect(width-82.,10.,64.,28.),0x293238,5.);p.label(if zh{"返回"}else{"Back"},rect(width-70.,10.,52.,28.),11.,TEXT,false);hits.push(Area{hit:Hit::BackPreferences,r:rect(width-82.,10.,64.,28.)});
         p.fill(rect(18.,47.,290.,31.),0x1c2428,5.);p.border(rect(18.,47.,290.,31.),0x475b66,5.);p.search_icon(31.,60.,MUTED);
         if !self.manager_query.is_empty(){let r=rect(284.,49.,22.,27.);p.line(291.,57.,299.,65.,MUTED,1.2);p.line(299.,57.,291.,65.,MUTED,1.2);hits.push(Area{hit:Hit::ManagerClearSearch,r});}
+        for (provider, x, w) in [(Provider::Codex, 185., 78.), (Provider::Antigravity, 270., 110.)] {
+            if provider == Provider::Antigravity && !(live.antigravity_enabled && live.antigravity.detected) { continue; }
+            let r=rect(x,10.,w,27.);
+            p.source_badge(provider,r,x+13.,SourceBadgeStyle::Standard);
+            p.label(provider.label(),rect(x+27.,10.,w-28.,27.),11.,TEXT,false);
+            if self.manager_provider==provider { p.border(r,NEW_RESULT,5.); }
+            hits.push(Area{hit:Hit::ManagerProvider(provider),r});
+        }
+        if self.manager_provider == Provider::Antigravity {
+            self.draw_ag_manager(&live, width, height, &mut hits);
+            return hits;
+        }
+        let view=self.repair_service.view.lock().unwrap().clone();
+        let locked=view.busy||view.batch_running;
         let scan=rect(318.,48.,72.,30.);p.fill(scan,0x29383e,5.);p.repair_toolbar_icon(&Hit::RepairScan,325.,56.,MUTED);p.label(if zh{"扫描"}else{"Scan"},rect(345.,48.,43.,30.),11.,TEXT,false);if !locked{hits.push(Area{hit:Hit::RepairScan,r:scan});}
         let labels=if zh{["全部","正常","已归档","问题","孤立"]}else{["All","Normal","Archived","Issues","Orphan"]};
         for (i,label) in labels.iter().enumerate(){let x=398.+i as f32*83.;let r=rect(x,48.,77.,30.);p.fill(r,if self.repair_filter==i{0x304b48}else{0x29383e},5.);let color=if self.repair_filter==i{GREEN}else{MUTED};p.repair_toolbar_icon(&Hit::RepairFilter(i),x+7.,56.,color);p.label(label,rect(x+25.,48.,51.,30.),10.,TEXT,false);hits.push(Area{hit:Hit::RepairFilter(i),r});}
@@ -3234,10 +3255,11 @@ impl App {
         p.label(if zh{"会话 / 状态"}else{"Chat / status"},rect(48.,126.,390.,30.),11.,TEXT,false);
         for (i,label,x,w) in [(0,if zh{"最近使用"}else{"Last used"},460.,105.),(1,if zh{"磁盘占用"}else{"Disk size"},570.,100.),(2,if zh{"时长"}else{"Duration"},680.,80.)] {let active=self.repair_sort==i;let r=rect(x,126.,w,30.);if active{p.fill(rect(x,129.,w-4.,24.),0x31584e,4.);}let color=if active{GREEN}else{TEXT};if i==1{p.border(rect(x+5.,135.,10.,11.),color,1.);}else{p.border(rect(x+5.,135.,11.,11.),color,6.);p.line(x+10.,137.,x+10.,141.,color,1.);p.line(x+10.,141.,x+13.,143.,color,1.);}let text=if active{format!("{label} {}",if self.repair_ascending{"↑"}else{"↓"})}else{label.into()};p.label(&text,rect(x+20.,126.,w-20.,30.),10.,color,false);hits.push(Area{hit:Hit::RepairSort(i),r});}
         for (x,h) in [(773.,5.),(777.,8.),(781.,11.)]{p.fill(rect(x,146.-h,2.,h),TEXT,0.);}p.label(if zh{"记录构成"}else{"Record breakdown"},rect(788.,126.,125.,30.),10.,TEXT,false);
-        let live=self.snapshot();
         for (slot,row) in rows.iter().skip(top).take(MANAGER_PAGE).enumerate(){let y=MANAGER_TOP+slot as f32*MANAGER_ROW;let selected=self.manager_selected.contains(&row.id);let active=row.note=="running"||self.repair_activity.contains(&row.id);let r=rect(14.,y,width-28.,39.);p.fill(r,if selected{0x293f39}else if row.issue{0x382f23}else{0x252f33},5.);if selected{p.border(r,0x457460,5.);}
             self.manager_checkbox(p,22.,y+12.,selected);if !locked{hits.push(Area{hit:Hit::ManagerSelect(row.id.clone()),r:rect(19.,y+5.,24.,30.)});}
-            let icon=self.catalog.icon(&row.title);if !icon.is_empty(){p.label(&icon,rect(48.,y+3.,24.,32.),16.,TEXT,true);}let title=self.catalog.strip(&row.title);let ranges=if self.manager_query.trim().is_empty(){Vec::new()}else{self.manager_matcher.borrow().highlight(&row.id,title,&self.manager_query)};p.highlighted_title_sized(title,rect(76.,y+3.,if row.compressed{156.}else{232.},32.),&ranges,false,11.);
+            let icon=self.catalog.icon(&row.title);if !icon.is_empty(){p.label(&icon,rect(48.,y+3.,24.,32.),16.,TEXT,true);}let title=self.catalog.strip(&row.title);let ranges=if self.manager_query.trim().is_empty(){Vec::new()}else{self.manager_matcher.borrow().highlight(&row.id,title,&self.manager_query)};p.highlighted_title_sized(title,rect(76.,y+3.,if row.compressed{127.}else{203.},32.),&ranges,false,11.);
+            let source_x=if row.compressed {207.} else {283.};
+            p.source_badge(Provider::Codex,rect(source_x,y+8.,24.,24.),source_x+12.,SourceBadgeStyle::Standard);
             if row.compressed {let badge=rect(235.,y+9.,75.,22.);p.fill(badge,0x304e49,5.);p.label(if zh{"已压缩"}else{"Compressed"},rect(241.,y+9.,65.,22.),9.,GREEN,false);hits.push(Area{hit:Hit::Info(if zh{"会话文件已压缩"}else{"Session file is compressed"}.into()),r:badge});}
             let ar=rect(315.,y+9.,56.,22.);p.fill(ar,0x33464d,5.);p.border(rect(321.,y+15.,8.,7.),MUTED,1.);p.label(if row.archived{if zh{"归档"}else{"Archived"}}else if zh{"未归档"}else{"Local"},rect(332.,y+9.,39.,22.),9.,MUTED,false);
             let state=live.recent.rows.iter().find(|r|r.id==row.id).map(|r|r.state.as_str()).unwrap_or("");let is_done=state=="Done"||matches!(row.last_status.as_str(),"completed"|"failed"|"interrupted"|"cancelled"|"canceled");let status=if active{if zh{"活动"}else{"Busy"}}else if is_done{if zh{"完成"}else{"Done"}}else if zh{"未知"}else{"Unknown"};p.circle(381.,y+20.,2.8,if active{ORANGE}else if is_done{GREEN}else{MUTED});p.label(status,rect(387.,y+5.,66.,30.),10.,if active{ORANGE}else if is_done{GREEN}else{MUTED},false);
@@ -3277,13 +3299,14 @@ impl App {
     }
     unsafe fn manager_checkbox(&self,p:&Painter,x:f32,y:f32,on:bool){p.fill(rect(x,y,15.,15.),if on{0x3b826c}else{0x26343a},3.);p.border(rect(x,y,15.,15.),if on{0x8ed5b8}else{0x718993},3.);if on{p.line(x+3.,y+8.,x+6.,y+11.,0xd2f8e8,1.2);p.line(x+6.,y+11.,x+12.,y+4.,0xd2f8e8,1.2);}}
     unsafe fn tick(&mut self) {
-        if self.popup_kind==Some(Popup::Repair) {
+        if self.popup_kind==Some(Popup::Repair) && self.manager_provider == Provider::Codex {
             let (revision,spinning,retained)={let view=self.repair_service.view.lock().unwrap();(view.revision,(view.busy&&(view.compressing||view.decompressing||view.analyzing||view.cleaning))||view.batch_running,if !view.busy&&!view.batch_running{Some(view.rows.iter().map(|row|row.id.clone()).collect::<HashSet<_>>())}else{None})};
             if let Some(ids)=retained{self.manager_selected.retain(|id|ids.contains(id));}
             if revision!=self.repair_revision {self.repair_revision=revision;let _=InvalidateRect(self.popup,None,false);}
             if spinning&&Instant::now()>=self.repair_spinner_due{self.repair_spinner_due=Instant::now()+std::time::Duration::from_millis(200);let _=InvalidateRect(self.popup,None,false);}
         }
         self.finish_chat_copy();
+        self.finish_chat_export();
         self.check_reset_reminders();
         let language=crate::locale::status().0;
         if language!=self.ui_language {
@@ -3317,10 +3340,30 @@ impl App {
         self.update_docked_host(&live);
         if self.docked_host!=old_dock { self.sync_shortcut_scope(true); }
         self.finish_codex_navigation();
+        if live.codex_icon_error.is_some() {
+            let error = self.state.lock().unwrap().codex_icon_error.take();
+            if let Some(error) = error {
+                let title = if crate::locale::chinese() { "Codex 会话图标修改失败" } else { "Codex icon change failed" };
+                if matches!(self.popup_kind, Some(Popup::Recent | Popup::Fixed)) {
+                    self.set_copy_note(format!("{title} · {error}"));
+                } else if !self.testing {
+                    self.show_tray_notice(title, &error);
+                }
+            }
+        }
         self.finish_antigravity_navigation();
         self.finish_antigravity_icon_update();
         self.finish_claude_command();
-        if self.popup_kind==Some(Popup::Repair){let active=active_repair_ids(&live);if active!=self.repair_activity{self.repair_activity=active;let _=InvalidateRect(self.popup,None,false);}}
+        if self.popup_kind==Some(Popup::Repair) && self.manager_provider==Provider::Antigravity {
+            if !live.antigravity_enabled || !live.antigravity.detected {
+                self.switch_manager_provider(Provider::Codex);
+            } else if live.antigravity.revision!=self.antigravity_revision || !Arc::ptr_eq(&live.antigravity_metrics,&self.list_ag_metrics) {
+                self.sync_ag_manager(&live);
+                let _=InvalidateRect(self.popup,None,false);
+                if self.hover_card.visible { let _=InvalidateRect(self.hover_card.window,None,false); }
+            }
+        }
+        if self.popup_kind==Some(Popup::Repair)&&self.manager_provider==Provider::Codex{let active=active_repair_ids(&live);if active!=self.repair_activity{self.repair_activity=active;let _=InvalidateRect(self.popup,None,false);}}
         self.update_hover_card();
         self.update_reset_hover();
         self.update_ag_quota_hover(&live.antigravity_quota);
@@ -3335,7 +3378,8 @@ impl App {
             }
         }
         let provider_refreshed = self.popup_kind == Some(Popup::Recent)
-            && (self.antigravity_revision != live.antigravity.revision || self.claude_revision != live.claude.revision);
+            && (self.antigravity_revision != live.antigravity.revision || self.claude_revision != live.claude.revision
+                || self.remote_rows_at != live.remote_codex.updated);
         let rows_refreshed = provider_refreshed || (self.popup_kind == Some(Popup::Recent)
             || (self.popup_kind == Some(Popup::Fixed) && !live.recent.all_rows.is_empty()))
             && self.recent_rows_at != live.recent.loaded_at;
@@ -3348,6 +3392,8 @@ impl App {
             let roots:Vec<Row>=self.rows.iter().filter(|r|r.parent_id.is_none()
                 && Provider::of(&r.id)==Provider::Codex).cloned().collect();
             self.rows = data::stable_rows(&roots, &live.recent.rows);
+            live.remote_codex.sync_open_list(&mut self.rows);
+            self.remote_rows_at=live.remote_codex.updated;
             self.rows.extend(live.recent.subagents.iter().cloned());
             self.rows.extend(live.antigravity.rows.iter().cloned());
             self.rows.extend(live.claude.rows.iter().cloned());
@@ -3357,6 +3403,12 @@ impl App {
             self.validate_source_filter(&live);
             self.update_antigravity_query();
             if self.hover_card.visible {let _=InvalidateRect(self.hover_card.window,None,false);}
+        }
+        if self.popup_kind == Some(Popup::Recent)
+            && (rows_refreshed || !Arc::ptr_eq(&self.list_ag_metrics, &live.antigravity_metrics)) {
+            self.update_ag_list_metrics(&live);
+            let _ = InvalidateRect(self.popup, None, false);
+            if self.hover_card.visible { let _ = InvalidateRect(self.hover_card.window, None, false); }
         }
         if self.popup_kind == Some(Popup::Fixed) && !live.recent.all_rows.is_empty() && rows_refreshed {
             self.rows = data::stable_rows(&self.rows, &live.recent.all_rows);
@@ -3549,15 +3601,17 @@ impl App {
     }
 
     unsafe fn send_reset_reminder(&mut self, title: &str, body: &str) -> bool {
+        self.notice_alert_due=Instant::now()+std::time::Duration::from_secs(20);
+        self.show_tray_notice(title, body)
+    }
+    unsafe fn show_tray_notice(&self, title: &str, body: &str) -> bool {
         let mut data=NOTIFYICONDATAW{cbSize:size_of::<NOTIFYICONDATAW>() as u32,hWnd:self.bar,uID:1,
             uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO|NIIF_NOSOUND,..Default::default()};
         for (target,text) in [(&mut data.szInfoTitle[..],title),(&mut data.szInfo[..],body)] {
             let limit=target.len()-1;
             for (index,unit) in text.encode_utf16().take(limit).enumerate(){target[index]=unit;}
         }
-        let delivered=Shell_NotifyIconW(NIM_MODIFY,&data).as_bool();
-        self.notice_alert_due=Instant::now()+std::time::Duration::from_secs(20);
-        delivered
+        Shell_NotifyIconW(NIM_MODIFY,&data).as_bool()
     }
     unsafe fn open_icon_panel(&mut self) -> Result<()> {
         let row_height = if self.popup_kind == Some(Popup::Recent) { self.recent_row_height() as f32 } else { 40. };
@@ -3842,7 +3896,10 @@ impl App {
             WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
                 let target = HWND(lparam.0 as *mut _);
                 if !self.icon_owns(target) {
-                    if self.owns_popup_window(target) || self.bar_host(target).is_some() {
+                    if self.owns_popup_window(target)
+                        || self.bar_host(target).is_some()
+                        || (self.popup_kind == Some(Popup::Recent) && self.navigation_pending())
+                    {
                         self.close_icon_panel();
                     } else {
                         self.close_popup();
@@ -3854,7 +3911,64 @@ impl App {
         }
         Some(LRESULT(0))
     }
+    pub(crate) unsafe fn pin_popup_for_icon(&mut self) {
+        if !self.testing
+            && self.popup_kind == Some(Popup::Recent)
+            && !self.popup_pinned_for_icon
+            && IsWindowVisible(self.popup).as_bool()
+        {
+            let _ = SetWindowPos(
+                self.popup,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            self.popup_pinned_for_icon = true;
+        }
+    }
+    pub(crate) unsafe fn unpin_popup_for_icon(&mut self, restore_focus: bool) {
+        if !self.popup_pinned_for_icon {
+            return;
+        }
+        self.popup_pinned_for_icon = false;
+        if self.testing {
+            return;
+        }
+        let restore = restore_focus
+            && self.popup_kind == Some(Popup::Recent)
+            && IsWindowVisible(self.popup).as_bool();
+        if restore {
+            host::restore_foreground(self.popup);
+        }
+        let _ = SetWindowPos(
+            self.popup,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if restore {
+            let _ = SetWindowPos(
+                self.popup,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if !self.edit.is_invalid() {
+                let _ = SetFocus(self.edit);
+            }
+        }
+    }
     unsafe fn close_popup(&mut self) {
+        self.unpin_popup_for_icon(false);
         self.pressed_recent = None;
         self.close_push_form();
         if !self.manager_delete_edit.is_invalid(){let _=DestroyWindow(self.manager_delete_edit);self.manager_delete_edit=HWND::default();}self.manager_delete_ids.clear();self.manager_batch_menu=false;
@@ -3994,10 +4108,12 @@ impl App {
             Popup::Repair => [1190,700],
             Popup::Recent => {
                 self.source_filter = source.unwrap_or_else(|| self.active_provider(&live)).filter();
-                self.rows = live.recent.rows.clone();
+                self.rows = live.codex_rows();
+                self.remote_rows_at=live.remote_codex.updated;
                 self.rows.extend(live.recent.subagents.iter().cloned());
                 self.rows.extend(live.antigravity.rows.iter().cloned());
                 self.rows.extend(live.claude.rows.iter().cloned());
+                self.update_ag_list_metrics(&live);
                 self.antigravity_revision = live.antigravity.revision;
                 self.claude_revision = live.claude.revision;
                 self.validate_source_filter(&live);
@@ -4013,7 +4129,7 @@ impl App {
             self.scroll = 0;
             self.refresh_guard_events();
         }
-        if kind==Popup::Repair {self.scroll=0;self.manager_query.clear();self.manager_selected.clear();self.manager_batch_menu=false;self.manager_batch_io=false;self.repair_activity=active_repair_ids(&live);if !self.testing {self.repair_service.start(None,self.repair_activity.clone());}
+        if kind==Popup::Repair {self.scroll=0;self.manager_query.clear();self.manager_selected.clear();self.manager_batch_menu=false;self.manager_batch_io=false;self.repair_activity=active_repair_ids(&live);if self.manager_provider==Provider::Antigravity {self.sync_ag_manager(&live);} else if !self.testing {self.repair_service.start(None,self.repair_activity.clone());}
             self.edit=CreateWindowExW(WINDOW_EX_STYLE(0),w!("EDIT"),w!(""),WS_CHILD|WS_VISIBLE|WS_TABSTOP|WINDOW_STYLE(ES_AUTOHSCROLL as u32),52,51,230,24,self.popup,HMENU(110isize as *mut _),GetModuleHandleW(None)?,None)?;install_search_cue(self.edit,3)?;
         }
         if kind == Popup::Preferences {
@@ -4305,15 +4421,18 @@ impl App {
             self.paths.write("antigravity-status.json",&json!({"detected":true,"enabled":self.settings.antigravity_enabled,
                 "index_available":live.antigravity.available,"conversations":live.antigravity.rows.len(),
                 "desktop_window":live.antigravity_desktop.hwnd,"desktop_conversation":live.antigravity_desktop.conversation,
+                "header_slot":live.antigravity_desktop.slot,
                 "foreground_conversation":live.antigravity_foreground_chat,"new_results":live.antigravity.counts().2,
                 "docked_window":self.docked_host,"docked_source":self.active_provider(&live).label(),
                 "selected_model":live.antigravity_desktop.selected_model.as_ref().map(|model| model.name.as_str()),
                 "model_effect_hint":live.antigravity_desktop.selected_model.as_ref().and_then(|model| model.effect_hint.as_deref()),
                 "route_source":live.antigravity_desktop.route_source,"observer_error":live.antigravity_desktop.observer_error,
                 "model_label":self.ag_bar_model(&live).map(crate::antigravity::short_model_label),
+                "list_usage":live.antigravity_metrics.values().filter(|m|m.total_tokens.is_some()).count(),
+                "list_speeds":live.antigravity_metrics.values().filter(|m|m.latest_tps.is_some()).count(),
                 "list_models":live.antigravity.rows.iter().filter(|row| !row.execution.model.is_empty()).count(),
                 "metrics":live.antigravity_desktop.conversation.as_ref().and_then(|id|live.antigravity_metrics.get(id))
-                    .map(|m|json!({"output":m.output,"live_rate":m.live_rate,"speed_label":m.speed_label()})),
+                    .map(|m|json!({"total_tokens":m.total_tokens,"model_seconds":m.model_seconds,"output":m.output,"live_rate":m.live_rate,"latest_tps":m.latest_tps,"average_tps":m.average_tps,"ttft_ms":m.ttft_ms,"speed_label":m.speed_label()})),
                 "quota":{"groups":live.antigravity_quota.groups.len(),"checked_at":live.antigravity_quota.checked_at,
                     "stale":live.antigravity_quota.stale,"error":live.antigravity_quota.error,
                     "source":live.antigravity_quota.checked_at.map(|_|live.antigravity_quota.source.label(false)),
@@ -4321,13 +4440,34 @@ impl App {
                     "gemini_7d":live.antigravity_quota.gemini(crate::antigravity::quota::Window::Weekly).and_then(|b|b.remaining)}}));
         }
         let (_, title, status, _, _) = unsafe { self.bar_text(&live) };
-        self.paths.write(if self.testing{"rust-test-status.json"}else{"live-status.json"},&json!({"pid":std::process::id(),"runtime":"rust","ui_language":{"culture":crate::locale::status().0,"source":if crate::locale::status().1{"codex-uia"}else{"windows-default"}},"refresh":{"file_events":live.refresh_events.watching.load(Ordering::Relaxed),"settings":live.refresh_options},"updated_at":now(),"thread":self.identity(&live),"overview":self.identity(&live).is_empty() && data::visible_chat_title(&live.view_label).is_none(),"display_title":title,"display_status":status,"tokens":self.bar_usage(&live).0,"auto_thread":live.auto_thread,"topmost":false,"user_hidden":self.hidden,"host_hidden":self.host_hidden,"standalone":self.standalone,"host_window":live.host,"host_rect":self.last_host,"host_offset":self.settings.host_offset,"titlebar_slot":live.slot,"quota":live.quota,"quota_error":live.quota_error,"view_error":live.view_error,"snapshot_error":live.snapshot_error,"recent_cache":{"rows":live.recent.rows.len(),"busy_count":live.recent.busy_count,"stale":live.recent.stale,"error":live.recent.error},"active_view":{"thread":live.view,"label":live.view_label,"available":live.view.is_some() || data::visible_chat_title(&live.view_label).is_some(),"identity_pending":live.auto_thread && live.view.is_none() && data::visible_chat_title(&live.view_label).is_some(),"source":"uia-current-page"},"action_note":live.action_note,"capacity_retry":{"settings":live.capacity_options,"status":live.capacity_retry},"codex_git_guard":live.guard,"font":{"chinese":self.painter.chinese,"latin":"Segoe UI","emoji":"Segoe UI Emoji","renderer":"DirectWrite / software Direct2D","antialias":"ClearType","per_monitor_dpi":true}}));
+        self.paths.write(if self.testing{"rust-test-status.json"}else{"live-status.json"},&json!({"pid":std::process::id(),"runtime":"rust","ui_language":{"culture":crate::locale::status().0,"source":if crate::locale::status().1{"codex-uia"}else{"windows-default"}},"refresh":{"file_events":live.refresh_events.watching.load(Ordering::Relaxed),"settings":live.refresh_options},"updated_at":now(),"thread":self.identity(&live),"overview":self.identity(&live).is_empty() && data::visible_chat_title(&live.view_label).is_none(),"display_title":title,"display_status":status,"tokens":self.bar_usage(&live).0,"auto_thread":live.auto_thread,"topmost":false,"user_hidden":self.hidden,"host_hidden":self.host_hidden,"standalone":self.standalone,"host_window":live.host,"host_rect":self.last_host,"host_offset":self.settings.host_offset,"titlebar_slot":live.slot,"quota":live.quota,"quota_error":live.quota_error,"view_error":live.view_error,"snapshot_error":live.snapshot_error,"recent_cache":{"rows":live.recent.rows.len()+live.remote_codex.rows.len(),"busy_count":live.codex_busy(),"remote_rows":live.remote_codex.rows.len(),"remote_busy":live.remote_codex.rows.iter().filter(|row|row.state=="Busy").count(),"remote_unavailable":live.remote_codex.unavailable,"stale":live.recent.stale,"error":live.recent.error},"active_view":{"thread":live.view,"label":live.view_label,"available":live.view.is_some() || data::visible_chat_title(&live.view_label).is_some(),"identity_pending":live.auto_thread && live.view.is_none() && data::visible_chat_title(&live.view_label).is_some(),"source":"uia-current-page"},"action_note":live.action_note,"capacity_retry":{"settings":live.capacity_options,"status":live.capacity_retry},"codex_git_guard":live.guard,"font":{"chinese":self.painter.chinese,"latin":"Segoe UI","emoji":"Segoe UI Emoji","renderer":"DirectWrite / software Direct2D","antialias":"ClearType","per_monitor_dpi":true}}));
     }
     unsafe fn hit(&mut self, hit: Hit) -> Option<Action> {
         if matches!(hit,Hit::AnalyzeOne(_)|Hit::CleanOne(_)|Hit::CleanMenu(_)|Hit::ReduceOne(_)|Hit::DecompressOne(_)|Hit::RepairOne(_)|Hit::RepairAll|Hit::RepairScan|Hit::ReduceAll|Hit::ManagerBatch(_)) && self.repair_service.view.lock().unwrap().batch_running {return None}
         match hit {
             Hit::Numeric(target)=>{if let Err(error)=self.begin_numeric(target){self.preferences_note=format!("{error:#}");}}
-            Hit::RepairPanel => {self.repair_return_recent=self.popup_kind==Some(Popup::Recent);let _=self.popup(Popup::Repair);}
+            Hit::ManagerProvider(provider) => self.switch_manager_provider(provider),
+            Hit::ManagerOpenAg(key) => {
+                if self.manager_provider == Provider::Antigravity && !self.navigation_pending() {
+                    if let Some(id) = crate::antigravity::id(&key) { self.navigate_antigravity(id.to_owned(), key); }
+                }
+            }
+            Hit::ManagerCopyId(id) => {
+                if self.manager_provider==Provider::Antigravity && crate::antigravity::id(&id).is_some() {
+                    let menu=self.copy_menu(id,String::new());
+                    self.execute_chat_copy(self.popup,&menu,ChatCopyAction::Id);
+                }
+            }
+            Hit::RepairPanel => {
+                let live=self.snapshot();
+                let prefer_ag = match (self.popup_kind, self.source_filter) {
+                    (Some(Popup::Recent), crate::antigravity::Filter::Antigravity) => true,
+                    (Some(Popup::Recent), crate::antigravity::Filter::Codex) => false,
+                    _ => self.active_provider(&live) == Provider::Antigravity,
+                };
+                self.manager_provider=if prefer_ag && live.antigravity_enabled && live.antigravity.detected {Provider::Antigravity} else {Provider::Codex};
+                self.repair_filter=0;
+                self.repair_return_recent=self.popup_kind==Some(Popup::Recent);let _=self.popup(Popup::Repair);}
             Hit::ManagerClearSearch=>{self.manager_query.clear();self.scroll=0;let _=SetWindowTextW(self.edit,w!(""));let _=SetFocus(self.edit);let _=InvalidateRect(self.popup,None,false);}
             Hit::ManagerSelect(id)=>{if !self.manager_selected.insert(id.clone()){self.manager_selected.remove(&id);}let _=InvalidateRect(self.popup,None,false);}
             Hit::ManagerSelectAll=>{let rows=self.repair_rows();crate::manager::toggle_filtered(&mut self.manager_selected,&rows);let _=InvalidateRect(self.popup,None,false);}
@@ -4575,12 +4715,14 @@ impl App {
                 self.close_icon_panel();
                 let live = self.snapshot();
                 if let Some(target) = self.current_icon_target(&live) {
+                    if live.remote_codex.rows.iter().any(|r|r.id==target.0) {return None;}
                     self.icon_target = Some(target);
                     let _ = self.popup(Popup::Icons);
                 }
             }
             Hit::ChatIcon(id) => {
                 if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+                    if row.remote_machine().is_some(){return self.hit(Hit::Recent(id));}
                     let target = (row.id.clone(), row.label.clone());
                     self.close_icon_panel();
                     self.icon_target = Some(target);
@@ -4620,6 +4762,10 @@ impl App {
                     self.navigate_antigravity(conversation.to_owned(), id);
                     return None;
                 }
+                let target = if self.search_body && self.body_only.contains(&id) {
+                    self.body_previews.get(&id).and_then(|preview|
+                        crate::reveal::Target::new(preview, &self.search))
+                } else { None };
                 let mut live = self.state.lock().unwrap();
                 live.auto_thread = true;
                 live.action_pending = true;
@@ -4632,7 +4778,7 @@ impl App {
                     self.codex_navigation = Some(id.clone());
                     self.handoff_to_provider(Provider::Codex, &id);
                 }
-                return Some(Action::Navigate(id));
+                return Some(Action::Navigate(id, target));
             }
             Hit::ToggleAgents(id) => {
                 if !self.expanded_agents.remove(&id) {self.expanded_agents.insert(id);}
@@ -4665,6 +4811,11 @@ impl App {
                             .unwrap_or_default()
                     }
                 };
+                if self.icon_panel.is_some() {
+                    self.close_icon_panel();
+                } else {
+                    self.close_popup();
+                }
                 let antigravity=crate::antigravity::id(&id).is_some();
                 let action = if let Some(conversation) = crate::claude::id(&id) {
                     self.start_claude_command(conversation.to_owned(), Some(icon));
@@ -4676,11 +4827,6 @@ impl App {
                     self.state.lock().unwrap().action_pending = true;
                     Some(Action::Icon(id, icon))
                 };
-                if self.icon_panel.is_some() {
-                    self.close_icon_panel();
-                } else {
-                    self.close_popup();
-                }
                 return action;
             }
             Hit::Refresh => {
@@ -5370,7 +5516,7 @@ unsafe extern "system" fn wndproc(
                 app.clean_menu=None;
                 app.manager_batch_menu=false;
                 let delta=((wparam.0>>16) as i16) as i32;
-                if !app.manager_delete_ids.is_empty(){app.manager_delete_scroll=if delta<0{(app.manager_delete_scroll+3).min(app.manager_delete_ids.len().saturating_sub(7))}else{app.manager_delete_scroll.saturating_sub(3)};}else{app.scroll=if delta<0{(app.scroll+3).min(app.repair_rows().len().saturating_sub(MANAGER_PAGE))}else{app.scroll.saturating_sub(3)};}
+                if !app.manager_delete_ids.is_empty(){app.manager_delete_scroll=if delta<0{(app.manager_delete_scroll+3).min(app.manager_delete_ids.len().saturating_sub(7))}else{app.manager_delete_scroll.saturating_sub(3)};}else{app.scroll=if delta<0{(app.scroll+3).min(app.manager_row_count().saturating_sub(MANAGER_PAGE))}else{app.scroll.saturating_sub(3)};}
                 let _=InvalidateRect(app.popup,None,false);Some(LRESULT(0))
             }
             WM_MOUSEWHEEL if !is_bar && app.popup_kind == Some(Popup::GuardLogs) => {
@@ -5570,7 +5716,7 @@ pub fn run(paths: Paths, settings: Settings, state: State, stop: Stop) -> Result
         let mut observers = host::start(&paths, &state, &stop);
         observers.extend(crate::antigravity::start(&state,&stop));
         observers.extend(crate::antigravity::start_desktop(&state,&stop));
-        observers.extend(crate::antigravity::quota::start(&state,&stop,&paths.runtime));
+        observers.extend(crate::antigravity::quota::start(&state,&stop));
         observers.extend(crate::antigravity::metrics::start(&state,&stop));
         observers.extend(crate::claude::start(&state,&stop));
         observers.push(guard::start(&paths, &state, &stop));
@@ -6085,7 +6231,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         let (actions, received) = std::sync::mpsc::channel();
         ACTIONS.with(|a| *a.borrow_mut() = Some(actions));
         assert!(app.fixed_key(VK_RETURN.0 as u32));
-        assert!(matches!(received.try_recv().unwrap(), Action::Navigate(id) if id == rows[24].id));
+        assert!(matches!(received.try_recv().unwrap(), Action::Navigate(id, None) if id == rows[24].id));
         ACTIONS.with(|a| *a.borrow_mut() = None);
         Arc::make_mut(&mut state.lock().unwrap().recent).rows = rows.clone();
         app.close_popup();
@@ -6391,11 +6537,11 @@ pub fn self_test(paths: &Paths) -> Result<()> {
         app.body_previews = [
             (
                 rows[0].id.clone(),
-                "支持 Mingcheng 2 匹配，并在会话名称下方高亮正文。".into(),
+                body::Preview {text:"支持 Mingcheng 2 匹配，并在会话名称下方高亮正文。".into(),rowid:1},
             ),
             (
                 rows[39].id.clone(),
-                "讨论过 mingcheng 2 的正文索引和相机采集。".into(),
+                body::Preview {text:"讨论过 mingcheng 2 的正文索引和相机采集。".into(),rowid:2},
             ),
         ]
         .into_iter()
@@ -6886,6 +7032,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
 }
 
 include!("recent.rs");
+include!("manager_providers.rs");
 include!("multi_bar.rs");
 
 include!("context_menu.rs");

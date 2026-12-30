@@ -247,6 +247,10 @@ impl Row {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Recent {
+    // Live-only names for displaying metrics when a compressed, local-only
+    // copy makes the title ambiguous. Never use these to route actions.
+    #[serde(skip)]
+    pub desktop_titles: HashMap<String, Option<String>>,
     // Child agents are rendered only under their parent; never counted as chats.
     #[serde(skip)]
     pub subagents: Vec<Row>,
@@ -275,6 +279,12 @@ pub struct Recent {
     pub error: String,
 }
 impl Recent {
+    pub fn active_display_row(&self, title: &str) -> Option<&Row> {
+        if self.stale || now()-self.loaded_at > 15. { return None; }
+        let id=self.desktop_titles.get(title)?.as_ref()?;
+        self.rows.iter().find(|row| &row.id==id && row.label==title &&
+            matches!(row.state.as_str(), "Busy" | "Waiting"))
+    }
     pub fn mark_opened(&mut self, id: &str) -> Option<OpenedResult> {
         let timestamp = self.rows.iter().chain(&self.all_rows).find(|row| row.id == id).map(|row| OpenedResult{updated_at:row.updated_at,completed_at:row.completed_at()});
         for row in self.rows.iter_mut().chain(&mut self.all_rows).chain(&mut self.busy_metrics) {
@@ -638,6 +648,7 @@ struct TokenData {
     modern_rate: Option<Rate>,
     modern_sample: Option<(f64, u64)>,
     modern_turn: Option<String>,
+    tool_return_at: Option<f64>,
     turn_start: Option<f64>,
     execution: crate::telemetry::Execution,
     context_at: Option<f64>,
@@ -676,6 +687,19 @@ struct CompletedTurn {
     duration_ms: Option<f64>,
 }
 const COMPLETED_TURN_SQL: &str = "SELECT turn_id,started_at,completed_at,rollout_byte_offset,rollout_end_byte_offset,duration_ms FROM thread_turns WHERE thread_id=? AND status='completed' ORDER BY rollout_ordinal DESC LIMIT 1";
+
+// Restored chats keep their public ID, but the active rollout can have a
+// separate history projection. Use its turn times and offsets as a pair.
+fn history_source<'a>(history: &Connection, id: &'a str, path: &str) -> std::borrow::Cow<'a, str> {
+    let Some(alias) = crate::prompts::alias(id, path) else { return id.into() };
+    let Ok(mut q) = history.prepare_cached(
+        "SELECT COALESCE(started_at,completed_at,0),rollout_ordinal FROM thread_turns
+         WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1"
+    ) else { return id.into() };
+    let mut latest = |key: &str| q.query_row([key], |row| Ok((row.get::<_,f64>(0)?,row.get::<_,i64>(1)?))).optional().ok().flatten();
+    let candidate = latest(&alias);
+    if candidate.is_some() && candidate >= latest(id) { alias.into() } else { id.into() }
+}
 
 fn indexed_completed_turn(query: &mut rusqlite::Statement<'_>, id: &str) -> Option<CompletedTurn> {
     query.query_row([id], |r| Ok(CompletedTurn {
@@ -738,8 +762,51 @@ struct Cache {
     offset: u64,
     data: TokenData,
 }
+
+// The renderer may hold the old title until its next sidebar refresh.
+// Only accept an old name recorded by Codex for this exact thread, where
+// the current name differs solely by an emoji. Never guess by a suffix.
+#[derive(Default)]
+struct IconAliases {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    names: HashMap<String, (String, String)>,
+}
+impl IconAliases {
+    fn refresh(&mut self, paths: &Paths) -> Result<()> {
+        let path = paths.home.join("session_index.jsonl");
+        let meta = fs::metadata(&path)?;
+        let stamp = (meta.len(), meta.modified()?);
+        if self.stamp == Some(stamp) { return Ok(()); }
+        let mut file = File::open(path)?;
+        const LIMIT: u64 = 512 * 1024;
+        file.seek(SeekFrom::Start(stamp.0.saturating_sub(LIMIT)))?;
+        let mut tail = Vec::new();
+        file.take(LIMIT).read_to_end(&mut tail)?;
+        #[derive(Deserialize)]
+        struct Entry { id: String, thread_name: String }
+        let mut owners: HashMap<String, Option<String>> = HashMap::new();
+        let mut latest = HashMap::new();
+        for line in tail.split(|b| *b == b'\n') {
+            let Ok(Entry { id, thread_name }) = serde_json::from_slice(line) else { continue };
+            owners.entry(thread_name.clone())
+                .and_modify(|owner| { if owner.as_ref()!=Some(&id) { *owner=None; } })
+                .or_insert_with(||Some(id.clone()));
+            latest.insert(id, thread_name);
+        }
+        let catalog = Catalog::load(paths)?;
+        self.names = owners.into_iter().filter_map(|(old, owner)| {
+            let id = owner?;
+            let new = latest.get(&id)?;
+            (old != *new && !catalog.strip(new).is_empty() && catalog.strip(&old)==catalog.strip(new))
+                .then(|| (old,(id,new.clone())))
+        }).collect();
+        self.stamp = Some(stamp);
+        Ok(())
+    }
+}
 pub struct Store {
     paths: Paths,
+    icon_aliases: RefCell<IconAliases>,
     databases: RefCell<HashMap<String, Rc<Connection>>>,
     cache: HashMap<String, Cache>,
     turn_contexts: HashMap<String, (String, u64, Option<crate::telemetry::Execution>)>,
@@ -752,6 +819,7 @@ impl Store {
     pub fn new(paths: &Paths) -> Self {
         Self {
             paths: paths.clone(),
+            icon_aliases: RefCell::default(),
             databases: RefCell::new(HashMap::new()),
             cache: HashMap::new(),
             turn_contexts: HashMap::new(),
@@ -849,6 +917,17 @@ impl Store {
         let ids = query
             .query_map([label], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            let mut aliases = self.icon_aliases.borrow_mut();
+            if aliases.refresh(&self.paths).is_ok() {
+                if let Some((id, expected)) = aliases.names.get(label) {
+                    let valid = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND name=? AND archived=0 AND agent_path IS NULL)",
+                        [id,expected], |row| row.get::<_,bool>(0))?;
+                    return Ok(valid.then(||id.clone()));
+                }
+            }
+        }
         Ok(if ids.len() == 1 {
             ids.into_iter().next()
         } else {
@@ -929,14 +1008,16 @@ impl Store {
                 ))
             },
         )?;
-        snap.turn=self.db("thread_history_1.sqlite")?.query_row("SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",[id],|r|Ok(Turn{status:r.get(0)?,started_at:r.get(1)?,completed_at:r.get(2)?})).optional()?.unwrap_or_default();
+        let history=self.db("thread_history_1.sqlite")?;
+        let source=history_source(&history,id,&path);
+        snap.turn=history.query_row("SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",[source.as_ref()],|r|Ok(Turn{status:r.get(0)?,started_at:r.get(1)?,completed_at:r.get(2)?})).optional()?.unwrap_or_default();
         snap.execution.model = snap.model.clone();
         snap.execution.effort = db.query_row("SELECT reasoning_effort FROM threads WHERE id=?", [id], |r| r.get::<_,Option<String>>(0)).ok().flatten().unwrap_or_default();
         // The history projection points directly at the current turn. Read at
         // most 128 KiB once per turn instead of searching a large rollout.
-        if let Ok((turn, offset)) = self.db("thread_history_1.sqlite")?.query_row(
+        if let Ok((turn, offset)) = history.query_row(
             "SELECT turn_id,rollout_byte_offset FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",
-            [id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<u64>>(1)?))) {
+            [source.as_ref()], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<u64>>(1)?))) {
             if let Some(context) = offset.and_then(|offset| self.turn_context(&path, &turn, offset)) {
                 if !context.model.is_empty() { snap.execution.model = context.model; }
                 if !context.effort.is_empty() { snap.execution.effort = context.effort; }
@@ -957,9 +1038,8 @@ impl Store {
                 snap.activity = Activity::default();
             }
         }
-        let history = self.db("thread_history_1.sqlite")?;
         if let Ok(mut query) = history.prepare_cached(COMPLETED_TURN_SQL) {
-            snap.previous_tps = self.previous_rate(&path, indexed_completed_turn(&mut query, id), &mut 1);
+            snap.previous_tps = self.previous_rate(&path, indexed_completed_turn(&mut query, source.as_ref()), &mut 1);
         }
         Ok(snap)
     }
@@ -1037,6 +1117,7 @@ impl Store {
             if event["type"] == "event_msg" && payload["type"] == "task_started" {
                 data.execution = Default::default();
                 data.context_at = None;
+                data.tool_return_at = None;
                 data.turn_start = event["timestamp"].as_str().and_then(timestamp);
                 data.sample = None;
                 data.rate = None;
@@ -1044,16 +1125,35 @@ impl Store {
                 data.modern_sample = None;
                 data.modern_rate = None;
             }
+            if event["type"] == "response_item" && matches!(payload["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output")) {
+                data.tool_return_at = event["timestamp"].as_str().and_then(timestamp);
+            }
             if event["type"] == "token_usage_record" {
                 if let (Some(at), Some(turn), Some(total)) = (event["timestamp"].as_str().and_then(timestamp),
                     payload["turn_id"].as_str(), payload["turn_token_usage"]["output_tokens"].as_u64()) {
-                    if data.modern_turn.as_deref() != Some(turn) {
+                    let same_turn = data.modern_turn.as_deref() == Some(turn);
+                    if !same_turn {
                         data.modern_turn = Some(turn.into());
                         data.modern_sample = None;
                         data.modern_rate = None;
                     }
-                    let first = payload["usage"]["output_tokens"].as_u64().filter(|&n| n == total);
+                    let output = payload["usage"]["output_tokens"].as_u64();
+                    let first = output.filter(|&n| n == total);
+                    // The next request can begin only after its tool results.
+                    // Use this narrower interval only for a single accounted response.
+                    let before = data.modern_sample;
+                    let returned = data.tool_return_at.take();
                     TokenData::observe_rate(&mut data.modern_sample, &mut data.modern_rate, data.turn_start, at, total, first);
+                    if let (Some(start), Some(count)) = (returned, output.filter(|n| *n > 0 && *n <= total)) {
+                        let contiguous = match before {
+                            Some((prev, old)) => same_turn && start >= prev && total.checked_sub(old) == Some(count),
+                            None => data.modern_turn.as_deref()==Some(turn) && data.turn_start.is_some_and(|t| t<=start) && first.is_some(),
+                        };
+                        if contiguous && at-start >= 0.5 {
+                            data.modern_rate = Some(Rate { start, end:at, output_tokens:count, value:count as f64/(at-start) });
+                        }
+                    }
                 }
                 continue;
             }
@@ -1090,7 +1190,13 @@ impl Store {
         );
         Ok(data)
     }
+    pub fn local_recent(&mut self, sections: &Value) -> Result<Recent> {
+        self.collect_recent(&serde_json::json!({"sections": sections}), Some(now()))
+    }
     pub fn recent(&mut self, payload: &Value) -> Result<Recent> {
+        self.collect_recent(payload, None)
+    }
+    fn collect_recent(&mut self, payload: &Value, local_at: Option<f64>) -> Result<Recent> {
         let history = self.db("thread_history_1.sqlite")?;
         let entries: HashMap<_, _> = ["pinnedThreads", "threads"]
             .iter()
@@ -1124,7 +1230,9 @@ impl Store {
         let mut rollout_paths = state.prepare_cached("SELECT rollout_path FROM threads WHERE id=?").ok();
         let mut completed_read_budget = 8;
         for row in &mut rows {
-            row.total_seconds = durations.query_row([&row.id], |r| r.get(0))?;
+            let path = rollout_paths.as_mut().and_then(|q| q.query_row([&row.id], |r| r.get::<_,String>(0)).ok());
+            let source = history_source(&history, &row.id, path.as_deref().unwrap_or(""));
+            row.total_seconds = durations.query_row([source.as_ref()], |r| r.get(0))?;
             let entry = entries
                 .get(row.id.as_str())
                 .copied()
@@ -1138,7 +1246,7 @@ impl Store {
                 }
             }
             let (turn,turn_start,turn_end) = turns
-                .query_row([&row.id], |r| Ok((r.get::<_, String>(0)?,r.get::<_,Option<f64>>(1)?,r.get::<_,Option<f64>>(2)?)))
+                .query_row([source.as_ref()], |r| Ok((r.get::<_, String>(0)?,r.get::<_,Option<f64>>(1)?,r.get::<_,Option<f64>>(2)?)))
                 .optional()?
                 .unwrap_or_default();
             row.started_at=turn_start;
@@ -1152,6 +1260,11 @@ impl Store {
                     _ => "Ready",
                 },
                 _ => match turn.as_str() {
+                    // Interrupted clients can leave inProgress rows behind
+                    // indefinitely. Require a recent turn or session update.
+                    "inProgress" if turn_end.is_none() && local_at.is_some_and(|at| {
+                        turn_start.is_some_and(|start| (-5.0..=900.).contains(&(at - start.max(row.updated_at))))
+                    }) => "Busy",
                     "completed" => "Done",
                     "failed" => "Failed",
                     "interrupted" => "Stopped",
@@ -1192,12 +1305,8 @@ impl Store {
                     row.execution = snapshot.execution;
                     row.activity = snapshot.activity;
                 }
-            } else if let (Some(turns), Some(paths)) = (&mut completed_turns, &mut rollout_paths) {
-                if let Some(turn) = indexed_completed_turn(turns, &row.id) {
-                    if let Ok(path) = paths.query_row([&row.id], |r| r.get::<_, String>(0)) {
-                        row.previous_tps = self.previous_rate(&path, Some(turn), &mut completed_read_budget);
-                    }
-                }
+            } else if let (Some(turns), Some(path)) = (&mut completed_turns, path) {
+                row.previous_tps = self.previous_rate(&path, indexed_completed_turn(turns, source.as_ref()), &mut completed_read_budget);
             }
         }
         let parent_ids=rows.iter().map(|row|row.id.clone()).collect();
@@ -1210,10 +1319,17 @@ impl Store {
             }
         }
         let busy_metrics: Vec<Row> = rows.iter().filter(|r| r.state == "Busy").cloned().collect();
+        let mut desktop_titles=HashMap::new();
+        for (id,entry) in entries {
+            if let Some(title)=entry["title"].as_str().filter(|t|!t.is_empty() && t.len()<=512) {
+                desktop_titles.entry(title.to_owned()).and_modify(|v| *v=None).or_insert_with(||Some(id.to_owned()));
+            }
+        }
         rows.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         let mut all_rows = rows.clone();
         all_rows.sort_by_key(|r| r.state != "Busy");
         Ok(Recent {
+            desktop_titles,
             subagents,
             capacity_failures,
             capacity_available,
@@ -1224,6 +1340,7 @@ impl Store {
             busy_count: Some(busy_metrics.len()),
             busy_metrics,
             loaded_at: now(),
+            stale: local_at.is_some(),
             ..Recent::default()
         })
     }
@@ -1565,6 +1682,47 @@ mod tests {
     }
 
     #[test]
+    fn restored_chat_reads_current_projection_and_excludes_tool_wait() {
+        let (paths,dir)=fixture("restored-rate");
+        let root="00000000-0000-0000-0000-000000000001";
+        let alias="00000000-0000-0000-0000-000000000002";
+        let path=dir.join(format!("rollout-date-{root}_{alias}.jsonl"));
+        let path=path.to_str().unwrap();
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE thread_turns(thread_id TEXT,started_at REAL,completed_at REAL,rollout_ordinal INTEGER)").unwrap();
+        db.execute("INSERT INTO thread_turns VALUES (?,1,2,1)",[root]).unwrap();
+        assert_eq!(history_source(&db,root,path),root);
+        db.execute("INSERT INTO thread_turns VALUES (?,20,NULL,2)",[alias]).unwrap();
+        assert_eq!(history_source(&db,root,path),alias);
+        let usage=|sec: u64, count: u64, total: u64| serde_json::json!({"type":"token_usage_record","timestamp":format!("2026-12-01T00:00:{sec:02}Z"),
+            "payload":{"turn_id":"current","usage":{"output_tokens":count},"turn_token_usage":{"output_tokens":total}}});
+        let returned=serde_json::json!({"type":"response_item","timestamp":"2026-12-01T00:00:35Z","payload":{"type":"custom_tool_call_output"}});
+        std::fs::write(path,format!("{}\n{returned}\n{}\n{}\n",usage(5,40,40),usage(40,100,140),usage(41,100,140))).unwrap();
+        let rate=Store::new(&paths).tokens(path).unwrap().modern_rate.unwrap();
+        assert_eq!((rate.output_tokens,rate.value),(100,20.));
+    }
+
+    #[test]
+    fn icon_alias_requires_recorded_unique_history_and_unchanged_title() {
+        let (mut paths, dir) = fixture("icon-alias");
+        paths.app = dir.clone();
+        let db = Connection::open(dir.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT,name TEXT,title TEXT,archived INTEGER,agent_path TEXT);
+            INSERT INTO threads VALUES('one','📷 Camera','prompt',0,NULL);").unwrap();
+        fs::write(paths.app.join("emoji_catalog.json"),r#"{"entries":[{"emoji":"📷","name":"camera","group":"test"}]}"#).unwrap();
+        let index = dir.join("session_index.jsonl");
+        let records = "{\"id\":\"one\",\"thread_name\":\"Camera\"}\n{\"id\":\"one\",\"thread_name\":\"📷 Camera\"}\n";
+        fs::write(&index, records).unwrap();
+        let store = Store::new(&paths);
+        assert_eq!(store.resolve("Camera").unwrap().as_deref(),Some("one"));
+        assert!(store.resolve("Other").unwrap().is_none());
+        db.execute("UPDATE threads SET name='New name'",[]).unwrap();
+        assert!(store.resolve("Camera").unwrap().is_none());
+        db.execute("UPDATE threads SET name='📷 Camera'",[]).unwrap();
+        fs::write(index,format!("{records}{{\"id\":\"two\",\"thread_name\":\"Camera\"}}\n")).unwrap();
+        assert!(store.resolve("Camera").unwrap().is_none());
+    }
+    #[test]
     fn title_identity_excludes_archived_subagents_and_ambiguous_names() {
         let (paths, dir) = fixture("identity");
         let db = Connection::open(dir.join("state_5.sqlite")).unwrap();
@@ -1703,6 +1861,17 @@ mod tests {
         assert!(recent.rows[0].newly_completed());
         assert!(!recent.rows[79].newly_completed());
         assert_eq!(recent.new_result_count(), 1);
+        let mut named=store.recent(&json!({"threads":[
+            {"kind":"codex","id":"chat-79","title":"会话 79","status":"active"}
+        ]})).unwrap();
+        assert_eq!(named.active_display_row("会话 79").unwrap().id,"chat-79");
+        named.stale=true;
+        assert!(named.active_display_row("会话 79").is_none());
+        let duplicate=store.recent(&json!({"threads":[
+            {"kind":"codex","id":"chat-79","title":"会话 79","status":"active"},
+            {"kind":"codex","id":"chat-2","title":"会话 79","status":"idle"}
+        ]})).unwrap();
+        assert!(duplicate.active_display_row("会话 79").is_none());
         let mut read = store.recent(&serde_json::json!({"threads":[
             {"kind":"codex","hostId":"local","id":"chat-0","status":"idle","isUnread":false}
         ]})).unwrap();
@@ -1727,6 +1896,18 @@ mod tests {
         let failure=live.capacity_failures.iter().find(|failure|failure.thread_id=="chat-0").expect("Live error must survive history ordinal resets and an old failure timestamp");
         assert_eq!(failure.turn_id,"live-capacity");assert!(failure.observed_at.is_some());assert!(failure.fresh(now()));
         assert_eq!(live.rows.iter().find(|row|row.id=="chat-0").unwrap().state,"Failed");
+        for (id, age) in [("chat-1", 10.), ("chat-2", 86400.), ("chat-3", 7200.)] {
+            history.execute("INSERT INTO thread_turns(thread_id,status,rollout_ordinal,started_at) VALUES(?,'inProgress',1,?)",
+                rusqlite::params![id,now()-age]).unwrap();
+        }
+        db.execute("UPDATE threads SET updated_at=? WHERE id='chat-3'", [now()-3.]).unwrap();
+        let local=store.local_recent(&Value::Null).unwrap();
+        assert!(local.stale);
+        assert_eq!(local.busy_count, Some(2));
+        assert!(local.busy_metrics.iter().all(|r|matches!(r.id.as_str(),"chat-1"|"chat-3")));
+        let restored=store.recent(&json!({"threads":[{"kind":"codex","id":"chat-1","status":"idle"}]})).unwrap();
+        assert_eq!(restored.busy_count, Some(0));
+        assert!(!restored.stale);
     }
 
     #[test]

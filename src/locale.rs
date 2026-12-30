@@ -17,6 +17,7 @@ pub fn translate(text:&str,zh:bool)->Cow<'_,str>{
     }
     if text.contains(" · ended "){return Cow::Owned(text.replace(" · ended "," · 已结束 "));}
     let translated=match text {
+        "Export chat… (PDF / MD / TXT / HTML)"=>"导出会话… (PDF / MD / TXT / HTML)",
         "Click to enter a value · Enter applies · Escape cancels"=>"点击输入数值 · 回车应用 · Esc 取消",
         "Sort: recent use, disk space, total duration · click to change"=>"排序：最近使用、磁盘占用、总时长 · 点击切换",
         "Session diagnostics and backed-up compatibility repair"=>"会话检查与备份修复",

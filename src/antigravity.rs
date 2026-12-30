@@ -3,11 +3,14 @@ pub(crate) mod navigation;
 pub(crate) mod metrics;
 pub(crate) mod quota;
 mod content;
+pub(crate) mod export;
+mod reveal;
 mod feishu;
 pub use content::read as read_preview;
 pub(crate) use content::read_full_reply;
 pub(crate) use feishu::{configured as feishu_sidecar_configured, install as install_feishu_sidecar,
-    probe as probe_feishu_sidecar, submit as submit_feishu_reply};
+    probe as probe_feishu_sidecar, repair_if_installed as repair_feishu_sidecar,
+    submit as submit_feishu_reply};
 pub use navigation::{open, set_title_icon};
 pub use navigation::start_desktop;
 
@@ -141,7 +144,7 @@ pub struct View {
     pub revision: u64,
     pub rows: Vec<Row>,
     pub query: String,
-    pub matches: HashMap<String, String>,
+    pub matches: HashMap<String, SearchHit>,
 }
 
 impl View {
@@ -197,6 +200,23 @@ pub(crate) fn reply_directory(id: &str) -> Option<String> {
         "SELECT CASE WHEN json_valid(workspace_uris) THEN json_extract(workspace_uris, '$[0]') END
          FROM conversation_summaries WHERE conversation_id=?1", [id], |row| row.get(0),
     ).ok()
+}
+
+pub(crate) fn conversation_title(id: &str) -> Option<String> {
+    let (title, preview): (String, String) = open_index(&database_path()?).ok()?.query_row(
+        "SELECT coalesce(title,''), substr(coalesce(preview,''),1,2500)
+         FROM conversation_summaries WHERE conversation_id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).ok()?;
+    let summary = content::visible_prompt(&preview);
+    let label: String = [title.trim(), summary.lines().next().unwrap_or("").trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())?
+        .chars()
+        .take(128)
+        .collect();
+    (!label.is_empty()).then_some(label)
 }
 
 fn open_index(path: &Path) -> Result<Connection> {
@@ -255,21 +275,27 @@ fn proto_number(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn proto_bytes(mut bytes: &[u8], field: u64) -> Option<&[u8]> {
-    while !bytes.is_empty() {
-        let tag = proto_number(&mut bytes)?;
-        let length = match tag & 7 {
-            0 => { proto_number(&mut bytes)?; continue; }
-            1 => 8,
-            2 => usize::try_from(proto_number(&mut bytes)?).ok()?,
-            5 => 4,
-            _ => return None,
-        };
-        let (value, rest) = bytes.split_at_checked(length)?;
-        if tag & 7 == 2 && tag >> 3 == field { return Some(value); }
-        bytes = rest;
-    }
-    None
+fn proto_fields(mut bytes: &[u8], field: u64) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        while !bytes.is_empty() {
+            let tag = proto_number(&mut bytes)?;
+            let length = match tag & 7 {
+                0 => { proto_number(&mut bytes)?; continue; }
+                1 => 8,
+                2 => usize::try_from(proto_number(&mut bytes)?).ok()?,
+                5 => 4,
+                _ => return None,
+            };
+            let (value, rest) = bytes.split_at_checked(length)?;
+            bytes = rest;
+            if tag & 7 == 2 && tag >> 3 == field { return Some(value); }
+        }
+        None
+    })
+}
+
+fn proto_bytes(bytes: &[u8], field: u64) -> Option<&[u8]> {
+    proto_fields(bytes, field).next()
 }
 
 fn workflow_child(summary: &[u8]) -> bool {
@@ -331,7 +357,14 @@ fn records(db: &Connection) -> Result<Vec<Record>> {
     Ok(rows)
 }
 
-fn indexed_matches(db: &Connection, query: &str) -> Result<HashMap<String, String>> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    pub text: String,
+    chunk: i64,
+    user: bool,
+}
+
+fn indexed_matches(db: &Connection, query: &str) -> Result<HashMap<String, SearchHit>> {
     if query.trim().is_empty() {
         return Ok(HashMap::new());
     }
@@ -341,11 +374,14 @@ fn indexed_matches(db: &Connection, query: &str) -> Result<HashMap<String, Strin
         instr(lower(user_body),lower(?1)) AS u, instr(lower(agent_body),lower(?1)) AS a
         FROM conversations_fts)
         SELECT conversation_id, CASE WHEN u>0 THEN substr(user_body,max(u-48,1),240)
-        ELSE substr(agent_body,max(a-48,1),240) END FROM hits
-        WHERE u>0 OR a>0 ORDER BY chunk_index DESC LIMIT 4000",
+        ELSE substr(agent_body,max(a-48,1),240) END, CAST(chunk_index AS INTEGER),
+        coalesce(u,0)>0 FROM hits
+        WHERE u>0 OR a>0 ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 4000",
     )?;
     let rows = stmt.query_map([query], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((r.get::<_, String>(0)?, SearchHit {
+            text: r.get(1)?, chunk: r.get(2)?, user: r.get(3)?,
+        }))
     })?;
     let mut matches = HashMap::new();
     for item in rows {
@@ -646,7 +682,7 @@ mod tests {
         assert!(Filter::Antigravity.includes(&first[0]) && !Filter::Antigravity.includes(&codex));
         assert!(Filter::All.includes(&first[0]) && Filter::All.includes(&codex));
         assert_eq!(
-            indexed_matches(&db, "80%").unwrap()[&first[0].id],
+            indexed_matches(&db, "80%").unwrap()[&first[0].id].text,
             "Mark 80% as visible"
         );
         assert!(indexed_matches(&db, "%'").unwrap().is_empty());

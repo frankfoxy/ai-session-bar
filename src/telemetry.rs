@@ -15,7 +15,7 @@ impl Execution {
     pub fn from_context(v: &Value) -> Self {
         Self {
             model: v["model"].as_str().unwrap_or_default().into(),
-            effort: v["effort"].as_str().or_else(|| v["reasoning_effort"].as_str()).unwrap_or_default().into(),
+            effort: v["effort"].as_str().or_else(|| v["reasoning_effort"].as_str()).or_else(|| v["reasoningEffort"].as_str()).unwrap_or_default().into(),
             service_tier: v["service_tier"].as_str().or_else(|| v["serviceTier"].as_str()).map(str::to_owned),
         }
     }

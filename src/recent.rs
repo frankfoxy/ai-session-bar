@@ -323,8 +323,16 @@ impl App {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         self.antigravity_navigation=Some(rx);
         self.set_copy_note(if crate::locale::chinese(){"正在打开 Antigravity 会话…"}else{"Opening Antigravity conversation…"}.into());
+        let target = self.antigravity_body().filter(|_| self.body_only.contains(&key))
+            .and_then(|view| view.matches.get(&key).cloned().map(|hit| (view.query.clone(), hit)));
         self.handoff_to_provider(Provider::Antigravity, &key);
-        std::thread::spawn(move || { let result=crate::antigravity::open(&conversation); let _=tx.send((key,result)); });
+        std::thread::spawn(move || {
+            let mut notify = Some(tx);
+            let result = crate::antigravity::open(&conversation, target, || {
+                if let Some(tx) = notify.take() { let _ = tx.send((key.clone(), Ok(()))); }
+            });
+            if let Some(tx) = notify { let _ = tx.send((key, result)); }
+        });
     }
 
     unsafe fn finish_antigravity_navigation(&mut self) {
@@ -344,7 +352,8 @@ impl App {
                     live.action_note = "Chat opened in Antigravity".into();
                 }
                 self.copy_note.clear();
-                if self.popup_kind==Some(Popup::Recent) { self.close_popup(); }
+                if self.popup_kind==Some(Popup::Recent) ||
+                    (self.popup_kind==Some(Popup::Repair) && self.manager_provider==Provider::Antigravity) { self.close_popup(); }
             }
             (_,Err(error))=>{
                 self.state.lock().unwrap().action_note = format!("Antigravity navigation failed: {error:#}");
@@ -373,6 +382,7 @@ impl App {
         let catalog = self.catalog.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.antigravity_icon_update = Some(rx);
+        self.pin_popup_for_icon();
         self.set_copy_note(if crate::locale::chinese() {
             "正在同步 Antigravity 会话图标…"
         } else {
@@ -394,6 +404,7 @@ impl App {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => (String::new(), Err(anyhow::anyhow!("Icon sync worker stopped"))),
         };
+        self.unpin_popup_for_icon(true);
         self.antigravity_icon_update = None;
         let zh = crate::locale::chinese();
         if let Err(error) = result {
@@ -423,39 +434,85 @@ impl App {
         let catalog = icon.as_ref().map(|_| self.catalog.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.claude_command = Some(rx);
-        if icon.is_none() { self.handoff_to_provider(Provider::Claude, &format!("claude:{native}")); }
+        let key = format!("claude:{native}");
+        if icon.is_none() {
+            self.handoff_to_provider(Provider::Claude, &key);
+        } else {
+            self.pin_popup_for_icon();
+            self.set_copy_note(if crate::locale::chinese() {
+                "正在同步 Claude 会话图标…"
+            } else {
+                "Syncing Claude chat icon…"
+            }.into());
+        }
         std::thread::spawn(move || {
             let changing_icon = icon.is_some();
             let result = match (icon, catalog) {
-                (Some(icon), Some(catalog)) => crate::claude::set_title_icon(&native, &icon, &catalog),
-                _ => crate::claude::open(&native),
+                (Some(icon), Some(catalog)) => crate::claude::set_title_icon(&native, &icon, &catalog).map(Some),
+                _ => crate::claude::open(&native).map(|()| None),
             };
-            let _ = tx.send((changing_icon, result));
+            let _ = tx.send((changing_icon, key, result));
         });
     }
 
     unsafe fn finish_claude_command(&mut self) {
         use std::sync::mpsc::TryRecvError;
         let Some(rx) = &self.claude_command else { return; };
-        let (icon, result) = match rx.try_recv() {
+        let (icon, key, result) = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => (false, Err(anyhow::anyhow!("Claude Desktop worker stopped"))),
+            Err(TryRecvError::Disconnected) => (false, String::new(), Err(anyhow::anyhow!("Claude Desktop worker stopped"))),
         };
+        if icon {
+            self.unpin_popup_for_icon(true);
+        }
         self.claude_command = None;
         if !icon {
             self.state.lock().unwrap().action_note = match &result {
-                Ok(()) => "Chat opened in Claude".into(),
+                Ok(_) => "Chat opened in Claude".into(),
                 Err(error) => format!("Claude Desktop navigation failed: {error:#}"),
             };
         }
         match result {
-            Ok(()) if !icon && self.popup_kind == Some(Popup::Recent) => self.close_popup(),
-            Ok(()) if icon => self.set_copy_note(if crate::locale::chinese() { "Claude 会话图标已同步" } else { "Claude chat icon synced" }.into()),
+            Ok(_) if !icon && self.popup_kind == Some(Popup::Recent) => self.close_popup(),
+            Ok(Some(new_label)) if icon => {
+                let mut updated = false;
+                for row in &mut self.rows {
+                    if row.id == key {
+                        row.label = new_label.clone();
+                        updated = true;
+                    }
+                }
+                if updated {
+                    self.chat_search.sync(&self.rows, &self.catalog);
+                    let _ = InvalidateRect(self.popup, None, false);
+                }
+                {
+                    let mut live = self.state.lock().unwrap();
+                    live.provider_list_refresh = live.provider_list_refresh.wrapping_add(1);
+                }
+                self.set_copy_note(if crate::locale::chinese() { "Claude 会话图标已同步" } else { "Claude chat icon synced" }.into());
+            }
+            Ok(None) if icon => {
+                self.set_copy_note(if crate::locale::chinese() { "Claude 会话图标已同步" } else { "Claude chat icon synced" }.into());
+            }
             Err(error) => self.set_copy_note(format!("Claude Desktop · {error:#}")),
             _ => {}
         }
     }
+    fn update_ag_list_metrics(&mut self, live: &crate::Shared) {
+        for row in &mut self.rows {
+            if crate::antigravity::id(&row.id).is_none() { continue; }
+            let metrics = live.antigravity_metrics.get(&row.id);
+            row.tokens = metrics.and_then(|m| m.total_tokens);
+            row.disk_bytes = metrics.and_then(|m| m.disk_bytes);
+            row.total_seconds = metrics.and_then(|m| m.model_seconds);
+            (row.tps, row.previous_tps) = metrics.map(|m| m.rates(&row.state)).unwrap_or_default();
+            row.rate_at = row.tps.map(|_| now());
+        }
+        self.list_ag_metrics = live.antigravity_metrics.clone();
+    }
+
     fn recent_row_height(&self) -> i32 {
         if self.settings.compact_recent {
             43
@@ -1319,8 +1376,11 @@ impl App {
             let icon_r = rect(left + 12.+indent, icon_y, 30., 30.);
             let icon=self.session_icon(&row.id,&row.label);
             let icon_hit=Hit::ChatIcon(row.id.clone());
-            area(icon_hit.clone(),icon_r);
-            if ag && icon.is_empty() {
+            if row.remote_machine().is_none(){area(icon_hit.clone(),icon_r);}
+            if row.remote_machine().is_some() && icon.is_empty(){
+                p.fill(icon_r,0x283c4e,7.);
+                p.label("↗",icon_r,17.,0x92c8f3,true);
+            } else if ag && icon.is_empty() {
                 let initials:String=self.catalog.strip(&row.label).chars().filter(|c|c.is_alphanumeric()).take(2).collect();
                 if !initials.is_empty() { p.fill(icon_r,if self.hover==Some(icon_hit){0x3a505c}else{0x303b43},7.);p.label(&initials,icon_r,11.,TEXT,true); }
             } else {
@@ -1361,7 +1421,7 @@ impl App {
             else if source_shift>0. {p.highlighted_title(title,rect(columns.title_left+indent,y+6.,(columns.title_width-indent-shift-source_shift).max(1.),32.),&highlight,false);}
             else if shift>0. {self.paint_title_with_project(title,&highlight,columns.title_left,y,columns.title_width,shift-4.);}
             else {p.highlighted_title(title,rect(columns.title_left+indent, y + 6., (columns.title_width-indent).max(1.), 32.),&highlight,false);}
-            let metrics = if busy {
+            let metrics = if busy && !ag {
                 format!("{} TOK · {}", data::compact(row.tokens),row.started_at.map(|t| data::duration(now() - t)).unwrap_or("—".into()))
             } else {
                 format!(
@@ -1386,7 +1446,7 @@ impl App {
                     false,
                 );
             } else {
-                let elapsed = if busy {
+                let elapsed = if busy && !ag {
                     row.started_at
                         .map(|t| data::duration(now() - t))
                         .unwrap_or("—".into())
@@ -1421,7 +1481,7 @@ impl App {
             if self.settings.compact_recent {
                 continue;
             }
-            let preview = if ag && live.antigravity.query==self.search.trim() {live.antigravity.matches.get(&row.id)} else {self.body_previews.get(&row.id)};
+            let preview = if ag && live.antigravity.query==self.search.trim() {live.antigravity.matches.get(&row.id).map(|p|&p.text)} else {self.body_previews.get(&row.id).map(|p|&p.text)};
             let snippet = preview.filter(|_| {
                 self.search_body
                     && !self.search.trim().is_empty()
@@ -1521,13 +1581,22 @@ impl App {
             .map(|(text, _)| p.width(crate::locale::text(text).as_ref(), 10.) + 31.)
             .sum();
         let mut lx = width - 16. - lw;
-        let (tok, rate, partial) = live.recent.totals();
-        let total = crate::locale::text(&format!(
-            "Total {}{} t/s · {} TOK",
-            rate.map(|v| format!("{v:.1}")).unwrap_or("—".into()),
-            if partial { "*" } else { "" },
-            data::compact(tok)
-        )).into_owned();
+        let total = if self.source_filter == crate::antigravity::Filter::Antigravity {
+            let mut sum: Option<u64> = None;
+            let mut rate: Option<f64> = None;
+            let mut partial = false;
+            for row in self.chat_filters.iter().map(|&i| &self.rows[i]) {
+                if let Some(tokens) = row.tokens { *sum.get_or_insert(0) += tokens; } else { partial = true; }
+                if let Some(tps) = row.rate() { *rate.get_or_insert(0.) += tps; }
+            }
+            format!("Total {} t/s · {}{} TOK", rate.map(|v| format!("{v:.1}")).unwrap_or("—".into()),
+                data::compact(sum), if partial && sum.is_some() { "*" } else { "" })
+        } else {
+            let (tok, rate, partial) = live.recent.totals();
+            format!("Total {}{} t/s · {} TOK", rate.map(|v| format!("{v:.1}")).unwrap_or("—".into()),
+                if partial { "*" } else { "" }, data::compact(tok))
+        };
+        let total = crate::locale::text(&total).into_owned();
         let tw = p.width(&total, 10.);
         let tx = lx - 14. - tw;
         p.ui_label(
@@ -1871,6 +1940,20 @@ unsafe fn verify_antigravity_extension(app: &mut App, paths: &Paths) -> Result<(
     assert_eq!(app.rows[app.chat_filters[0]].id,codex.id);
     app.close_popup();
     app.state.lock().unwrap().antigravity=std::sync::Arc::new(View { detected:true, available:true, rows:vec![ag.clone()], ..Default::default() });
+    app.popup(Popup::Repair)?;
+    app.hit(Hit::ManagerProvider(Provider::Antigravity));
+    let manager = capture(app,Some(Popup::Repair),1190,700,&paths.runtime.join("rust-antigravity-manager.png"))?;
+    assert!(manager.iter().any(|area|area.hit==Hit::ManagerOpenAg(ag.id.clone())));
+    assert!(manager.iter().any(|area|area.hit==Hit::ManagerCopyId(ag.id.clone())));
+    assert!(manager.iter().any(|area|area.hit==Hit::ChatIcon(ag.id.clone())));
+    assert!(!manager.iter().any(|area|matches!(area.hit,Hit::ManagerBatch(_)|Hit::ReduceAll|Hit::CleanOne(_))));
+    app.manager_query="absent".into();
+    assert_eq!(app.manager_row_count(),0);
+    app.hit(Hit::ManagerClearSearch);
+    assert_eq!(app.manager_row_count(),1);
+    app.hit(Hit::ManagerProvider(Provider::Codex));
+    assert_eq!(app.manager_provider,Provider::Codex);
+    app.close_popup();
     app.popup(Popup::Recent)?;
     let [w,h]=app.popup_size;
     let first=app.chat_filters[0];
@@ -1934,7 +2017,7 @@ unsafe fn verify_antigravity_extension(app: &mut App, paths: &Paths) -> Result<(
         }),..Default::default()
     };
     app.state.lock().unwrap().antigravity_metrics=Arc::new(HashMap::from([
-        (ag.id.clone(),crate::antigravity::metrics::Presentation {output:Some(900),live_rate:None}),
+        (ag.id.clone(),crate::antigravity::metrics::Presentation {output:Some(900),live_rate:None,..Default::default()}),
     ]));
     let codex_bar=capture(app,None,app.measure_bar() as u32,34,&paths.runtime.join("rust-dual-source-codex-bar.png"))?;
     assert!(!codex_bar.iter().any(|area|area.hit==Hit::AntigravityQuota));
@@ -2759,7 +2842,7 @@ unsafe fn verify_two_columns(app: &mut App, paths: &Paths) -> Result<()> {
     app.search_body = true;
     app.body_only.insert(app.rows[first].id.clone());
     app.body_previews
-        .insert(app.rows[first].id.clone(), app.rows[first].prompt.clone());
+        .insert(app.rows[first].id.clone(), body::Preview{text:app.rows[first].prompt.clone(),rowid:1});
     capture(
         app,
         Some(Popup::Recent),

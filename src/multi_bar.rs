@@ -1,11 +1,36 @@
 impl App {
-    unsafe fn draw_narrow_antigravity_bar(
+    unsafe fn draw_claude_quota(&self, live: &crate::Shared, x: f32, area: &mut impl FnMut(Hit, D2D_RECT_F)) {
+        let p = &self.painter;
+        let quota = self.claude_quota(live);
+        use crate::antigravity::quota::Window;
+        for (index, window) in [Window::FiveHours, Window::Weekly].into_iter().enumerate() {
+            let period = window.label();
+            let usage = quota.iter().find(|usage| usage.period == period);
+            let remaining = usage.map(|usage| f64::from(usage.remaining) / 100.);
+            let reset = usage.zip(window.seconds()).and_then(|(usage, seconds)| usage.reset_fraction(seconds));
+            p.compact_quota_row(x, index, period, remaining, reset, usage.is_some_and(|usage| usage.stale));
+            let detail = usage.map(|usage| {
+                if usage.stale {
+                    format!("{} · {}", usage.detail, if crate::locale::chinese() {"上次读取"} else {"Last reported"})
+                } else { usage.detail.clone() }
+            }).unwrap_or_else(|| {
+                if crate::locale::chinese() { format!("Claude Desktop 暂未提供 {period} 额度") }
+                else { format!("Claude Desktop {period} quota unavailable") }
+            });
+            let row_height = ag_quota_hover::SUMMARY_ROW_HEIGHT;
+            let y = ag_quota_hover::SUMMARY_ROW_TOP + index as f32 * row_height;
+            area(Hit::Info(detail), rect(x, y, ag_quota_hover::SUMMARY_WIDTH, row_height));
+        }
+    }
+
+    unsafe fn draw_narrow_provider_bar(
         &self,
+        provider: Provider,
         live: &crate::Shared,
         width: f32,
         area: &mut impl FnMut(Hit, D2D_RECT_F),
     ) {
-        let provider = Provider::Antigravity;
+        let claude = provider == Provider::Claude;
         let p = &self.painter;
         let badge = rect(3., 6., 22., 22.);
         if width < 72. {
@@ -23,7 +48,9 @@ impl App {
         area(if self.current_icon_target(live).is_some() { Hit::Icon } else { Hit::Title }, badge);
         let gear = width - 25.;
         let start = 30.;
-        let grip = width >= 94.;
+        // Keep Claude's two quota rows visible when the header only has room
+        // for the title, quota and settings (e.g. while restoring its window).
+        let grip = if claude { width >= start + 24. + ag_quota_hover::SUMMARY_WIDTH + 18. + 25. } else { width >= 94. };
         let content = gear - start - if grip { 18. } else { 0. };
         let title_width = (content - ag_quota_hover::SUMMARY_WIDTH).clamp(24., 38.).min(content);
         let mut spare = content - title_width;
@@ -33,11 +60,19 @@ impl App {
             true
         };
 
-        let quota = take(ag_quota_hover::SUMMARY_WIDTH);
-        let model = self.ag_bar_model(live).and_then(|selected| {
-            let label = crate::antigravity::short_model_label(selected);
+        let quota = (provider != Provider::Codex || !live.quota.is_empty()) && take(ag_quota_hover::SUMMARY_WIDTH);
+        let model = if provider == Provider::Codex {
+            self.current(live).map(|chat| (chat.execution.short(), chat.execution.tooltip()))
+        } else if claude {
+            self.claude_row(live).map(|row| (row.execution.short(), row.execution.tooltip()))
+        } else {
+            self.ag_bar_model(live).map(|selected| (
+                crate::antigravity::short_model_label(selected).into_owned(), self.ag_model_tooltip(live, selected),
+            ))
+        };
+        let model = model.filter(|(label, _)| !label.is_empty()).and_then(|(label, tip)| {
             let w = p.width(&label, 11.) + 8.;
-            take(w).then_some((selected, label, w))
+            take(w).then_some((tip, label, w))
         });
         let activity = self.bar_activity(live).filter(|_| take(20.));
         let unread = self.displayed_new_results(live);
@@ -50,11 +85,18 @@ impl App {
         }).collect();
         let own = chips.iter().find(|(source, ..)| *source == provider)
             .filter(|(_, _, _, _, w)| take(*w + 3.));
-        let tokens = self.ag_metrics(live).is_some_and(|metrics| metrics.output.is_some())
+        let has_tokens = if provider == Provider::Codex {
+            self.current(live).is_some()
+        } else if claude {
+            self.claude_desktop(live).is_some_and(|desktop| desktop.totals.is_some())
+        } else {
+            self.ag_metrics(live).is_some_and(|metrics| metrics.output.is_some())
+        };
+        let tokens = has_tokens
             .then(|| p.width(&tok, 11.) + 7.).filter(|&w| take(w));
         let notice = self.public_reset_view(live, provider).filter(|_| take(23.));
         let at = now();
-        let resets = quota_reset::upcoming(live, provider, &[], at);
+        let resets = quota_reset::upcoming(live, provider, self.claude_quota(live), at);
         let reset = resets.first().filter(|_| take(quota_reset::BADGE_WIDTH));
         let speed_width = (!speed.is_empty()).then(|| p.width(&speed, 11.) + 7.).filter(|&w| take(w));
         let all_chips = own.is_some() && take(chips.iter().filter(|(source, ..)| *source != provider)
@@ -93,9 +135,23 @@ impl App {
             x += 20.;
         }
         let zh = crate::locale::chinese();
+        let token_tip = if provider == Provider::Codex {
+            if zh { "会话 Token 用量" } else { "Session token usage" }
+        } else { match (claude, zh) {
+            (true, true) => "Claude 会话用量",
+            (true, false) => "Claude session usage",
+            (false, true) => "最近一次完成的模型调用 · 输出词元",
+            (false, false) => "Last completed model call · Output tokens",
+        }};
+        let speed_tip = match (provider != Provider::Antigravity, zh) {
+            (true, true) => "输出词元/秒 · 最近采样速率 / 上一轮完成回合平均",
+            (true, false) => "Output tokens/sec · Latest sampled rate / Last completed turn average",
+            (false, true) => "实时输出词元/秒",
+            (false, false) => "Live output tokens/sec",
+        };
         for (w, text, tip) in [
-            (tokens, &tok, if zh { "最近一次完成的模型调用 · 输出词元" } else { "Last completed model call · Output tokens" }),
-            (speed_width, &speed, if zh { "实时输出词元/秒" } else { "Live output tokens/sec" }),
+            (tokens, &tok, token_tip),
+            (speed_width, &speed, speed_tip),
         ] {
             if let Some(w) = w {
                 let r = rect(x, 2., w - 4., 30.);
@@ -104,15 +160,29 @@ impl App {
                 x += w;
             }
         }
-        if let Some((selected, label, w)) = model {
+        if let Some((tip, label, w)) = model {
             let r = rect(x, 2., w - 4., 30.);
-            area(Hit::Info(self.ag_model_tooltip(live, selected)), r);
+            area(Hit::Info(tip), r);
             p.model_label(&label, r, 11.);
             x += w;
         }
         if quota {
-            area(Hit::AntigravityQuota, rect(x, 2., ag_quota_hover::SUMMARY_WIDTH, 30.));
-            p.ag_quota_summary(&live.antigravity_quota, x);
+            if provider == Provider::Codex {
+                for (index, q) in live.quota.iter().take(2).enumerate() {
+                    let reset = q.reset.zip(q.minutes).filter(|(_, m)| *m > 0.)
+                        .map(|(at, minutes)| ((at - now()) / (minutes * 60.)).clamp(0., 1.));
+                    p.compact_quota_row(x, index, &q.label, Some(q.remaining / 100.), reset,
+                        !live.quota_error.is_empty() || now() - live.quota_at > 180.);
+                    let y = ag_quota_hover::SUMMARY_ROW_TOP + index as f32 * ag_quota_hover::SUMMARY_ROW_HEIGHT;
+                    area(Hit::Info(format!("{} · {:.0}% · {}", q.label, q.remaining, crate::telemetry::reset_tooltip(if zh { "额度重置" } else { "Quota reset" }, q.reset, at))),
+                        rect(x, y, ag_quota_hover::SUMMARY_WIDTH, ag_quota_hover::SUMMARY_ROW_HEIGHT));
+                }
+            } else if claude {
+                self.draw_claude_quota(live, x, area);
+            } else {
+                area(Hit::AntigravityQuota, rect(x, 2., ag_quota_hover::SUMMARY_WIDTH, 30.));
+                p.ag_quota_summary(&live.antigravity_quota, x);
+            }
             x += ag_quota_hover::SUMMARY_WIDTH;
         }
         if let Some(view) = notice {
@@ -288,8 +358,10 @@ impl App {
         let scaled = |v: i32| (v as f32 * dpi).round() as i32;
         let offset = self.satellite_offsets.get(&host).copied();
         let antigravity = Self::antigravity_at(live, host);
+        let host_width = ((bounds[2]-bounds[0]) as f32/dpi).floor() as i32;
         let (mut slot, offset) = if let Some(desktop) = antigravity {
-            (desktop.slot.unwrap_or([0; 4]), offset)
+            (desktop.slot.unwrap_or_else(||
+                crate::antigravity::navigation::desktop_titlebar_slot(host_width, vec![], None)), offset)
         } else if host == live.host {
             (
                 live.slot.filter(|_| live.slot_host == host)
@@ -318,26 +390,22 @@ impl App {
             )
         };
         let claude = Self::provider_at(live, host) == Provider::Claude;
-        let host_width = ((bounds[2]-bounds[0]) as f32/dpi).floor() as i32;
-        if antigravity.is_some() {
-            // Cached UI Automation bounds may refer to the window's old width.
-            let controls = (host_width - 140).max(0);
-            slot[0] = slot[0].clamp(0, controls);
-            slot[2] = slot[2].clamp(0, controls);
-        }
-        let slot_width = (slot[2]-slot[0]).min(host_width);
-        if claude && host_width < 28 {
+        let caption_left = (host_width - 140).max(0);
+        slot[0] = slot[0].clamp(0, caption_left);
+        slot[2] = slot[2].clamp(0, caption_left);
+        let slot_width = slot[2] - slot[0];
+        if host_width < 28 {
             if IsWindowVisible(window).as_bool() { let _ = ShowWindow(window, SW_HIDE); }
             return;
         }
-        let below_header = claude && slot_width < 28;
-        let ag_fits = antigravity.is_some() && slot_width >= 28 && slot[3] - slot[1] >= self.height;
-        let width = if below_header {
-            natural_width.min(190).min((host_width - 24).max(28))
-        } else if claude || ag_fits && offset.is_none() {
+        let fits = slot_width >= 28 && slot[3] - slot[1] >= self.height;
+        let tracks_header = offset.is_none_or(|[_, y]| y < 44 && y + self.height > 0);
+        let width = if fits && (tracks_header || claude) {
             natural_width.min(slot_width)
+        } else if claude && !fits {
+            natural_width.min(190).min((host_width - 24).max(28))
         } else {
-            natural_width
+            natural_width.min(host_width)
         };
         let [left, top, right, bottom] = [
             bounds[0] + scaled(slot[0]), bounds[1] + scaled(slot[1]),
@@ -345,7 +413,7 @@ impl App {
         ];
         let mut w = scaled(width);
         let h = scaled(self.height);
-        if ag_fits && offset.is_none() {
+        if fits && (tracks_header || claude) {
             w = w.min(right - left);
         }
         let centered = (bounds[0] + bounds[2] - w) / 2;
@@ -355,16 +423,16 @@ impl App {
             left + (right - left - w) / 2
         };
         let in_slot = (in_slot_x, top + (bottom - top - h) / 2);
-        let fallback = if below_header {
+        let fallback = if claude && !fits {
             ((bounds[2]-scaled(12)-w).max(bounds[0]), bounds[1]+scaled(48))
-        } else if claude {
+        } else if fits && w <= right-left {
             in_slot
         } else {
             (centered, bounds[1]+scaled(64))
         };
         let (mut x, mut y) = if let Some([x, y]) = offset {
             (bounds[0] + scaled(x), bounds[1] + scaled(y))
-        } else if right - left >= w && (antigravity.is_none() || ag_fits) {
+        } else if fits && right - left >= w {
             in_slot
         } else {
             fallback
@@ -538,7 +606,7 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
             ..Default::default()
         });
         live.antigravity_metrics = Arc::new(std::collections::HashMap::from([(ag_id.into(),
-            crate::antigravity::metrics::Presentation { output: Some(1374), live_rate: Some(30.) })]));
+            crate::antigravity::metrics::Presentation { output: Some(1374), live_rate: Some(30.), ..Default::default() })]));
         use crate::antigravity::quota::{Bucket, Group, View, Window};
         live.antigravity_quota = Arc::new(View {
             groups: vec![Group { name: "Gemini Models".into(), buckets: vec![
@@ -587,7 +655,12 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     assert_eq!(app.copy_target_at_bar(anchor, title.left+3., title.top+3.).as_ref().map(|target|target.0.as_str()), Some(id));
     let compact = capture(app, None, 168, 34, &paths.runtime.join("rust-claude-compact-dock.png"))?;
     assert!(compact.iter().any(|area| area.hit == Hit::Title));
+    assert!(compact.iter().any(|area| matches!(&area.hit, Hit::Info(tip) if tip.starts_with("7D 58%"))));
     assert!(compact.iter().all(|area| area.r.right <= 168.));
+    let medium = capture(app, None, 414, 34, &paths.runtime.join("rust-claude-dock-414.png"))?;
+    assert!(medium.iter().any(|area| matches!(&area.hit, Hit::ProviderBusy(Provider::Claude, _))));
+    assert!(medium.iter().any(|area| matches!(&area.hit, Hit::Info(tip) if tip.starts_with("5h 74%"))));
+    assert!(medium.iter().all(|area| area.r.left >= 0. && area.r.right <= 414.));
     let saved_notice = app.snapshot().reset_notice;
     app.state.lock().unwrap().reset_notice = Arc::new(crate::reset_notice::View {
         antigravity: Some(Box::new(crate::reset_notice::View {
@@ -645,6 +718,27 @@ unsafe fn verify_provider_bars(app: &mut App, paths: &Paths) -> Result<()> {
     let owner_bounds = host::bounds(claude.0 as isize).unwrap();
     let fallback_bounds = host::bounds(anchor.0 as isize).unwrap();
     assert!(fallback_bounds[1] > owner_bounds[1] && fallback_bounds[2] <= owner_bounds[2]);
+
+    // A minimized owner can come back with a different title-bar slot.
+    app.hidden = false;
+    let _ = ShowWindow(claude, SW_SHOWMINNOACTIVE);
+    app.refresh_docked_bars(&without_slot);
+    assert!(!IsWindowVisible(anchor).as_bool());
+    let _ = ShowWindow(claude, SW_SHOWNOACTIVATE);
+    let scale = GetDpiForWindow(claude).max(96) as f32 / 96.;
+    let natural = app.measure_at(claude.0 as isize, &live);
+    SetWindowPos(claude, HWND_TOP, 0, 0, ((natural + 240) as f32 * scale).ceil() as i32, 160,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)?;
+    let mut restored = live.clone();
+    let mut desktops = live.claude.desktops.clone();
+    desktops[0].slot = Some([80, 1, natural + 100, 37]);
+    restored.claude = Arc::new(crate::claude::View { desktops, ..Default::default() });
+    app.refresh_docked_bars(&restored);
+    assert!(IsWindowVisible(anchor).as_bool());
+    let placed = host::bounds(anchor.0 as isize).unwrap();
+    let expected = app.measure_at(claude.0 as isize, &restored);
+    assert_eq!(placed[2] - placed[0], (expected as f32 * scale).round() as i32);
+    app.hidden = was_hidden;
 
     let ag_host = ag.0 as isize;
     let ag_window = app.docked_bars[&ag_host].0;

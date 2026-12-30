@@ -170,12 +170,68 @@ function nativeCall(host, method, payload) {
     });
 }
 
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 1) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return error?.code === "EPERM";
+    }
+}
+
+function supersedeExisting(key) {
+    return new Promise((resolve) => {
+        const socket = net.createConnection(pipeName(key));
+        socket.setTimeout(2_000, () => socket.destroy());
+        socket.on("error", () => socket.destroy());
+        (async () => {
+            try {
+                const challenge = crypto.randomBytes(32).toString("hex");
+                const greeting = readFrame(socket);
+                writeFrame(socket, { challenge });
+                const { nonce, proof: hostProof } = await greeting;
+                if (typeof nonce !== "string" || !HEX_KEY.test(nonce)
+                    || !matches(hostProof, proof(key, "host", challenge, nonce))) {
+                    return false;
+                }
+                const receipt = readFrame(socket);
+                writeFrame(socket, { supersede: true, mac: proof(key, "supersede", challenge, nonce) });
+                return (await receipt).outcome === "superseded";
+            } catch {
+                return false;
+            } finally {
+                socket.destroy();
+            }
+        })().then(resolve, () => resolve(false));
+    });
+}
+
 function serve(key) {
     const host = connectOptions();
-    if (!host) return;
+    if (!host) {
+        process.exitCode = 1;
+        return;
+    }
     const active = new Set();
     let sendingImages = false;
-    const server = net.createServer(async (socket) => {
+    let shuttingDown = false;
+    let parentWatch = null;
+    let attempts = 0;
+    const pipe = pipeName(key);
+    let server;
+    function shutdown(code) {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        if (parentWatch) {
+            clearInterval(parentWatch);
+            parentWatch = null;
+        }
+        process.exitCode = code;
+        try { server?.close(); } catch {}
+        setTimeout(() => process.exit(code), 300).unref();
+    }
+    server = net.createServer(async (socket) => {
         socket.setTimeout(12_000, () => socket.destroy());
         socket.on("error", () => socket.destroy());
         try {
@@ -185,11 +241,18 @@ function serve(key) {
             const incoming = readFrame(socket);
             writeFrame(socket, { nonce, proof: proof(key, "host", challenge, nonce),
                 imageProof: proof(key, "native_media", challenge, nonce) });
-            const { id, text, mac, probe, images = [] } = await incoming;
+            const { id, text, mac, probe, supersede, images = [] } = await incoming;
+            if (supersede === true && matches(mac, proof(key, "supersede", challenge, nonce))) {
+                socket.end(JSON.stringify({ outcome: "superseded" }) + "\n");
+                shutdown(0);
+                return;
+            }
             if (probe === true && matches(mac, proof(key, "probe", challenge, nonce))) {
                 const result = await nativeCall(host, "GetCascadeTrajectory",
                     { cascadeId: "00000000-0000-0000-0000-000000000000" });
-                socket.end(JSON.stringify({ outcome: result === "missing" ? "ready" : "unavailable" }) + "\n");
+                const outcome = result === "missing" ? "ready" : "unavailable";
+                socket.end(JSON.stringify({ outcome }) + "\n");
+                if (outcome === "unavailable") shutdown(1);
                 return;
             }
             if (typeof id !== "string" || !UUID.test(id) || typeof text !== "string"
@@ -223,6 +286,7 @@ function serve(key) {
                 }
             }
             socket.end(JSON.stringify({ outcome }) + "\n");
+            if (outcome === "unavailable") shutdown(1);
         } catch {
             socket.destroy();
         } finally {
@@ -230,8 +294,29 @@ function serve(key) {
         }
     });
     server.maxConnections = 24;
-    server.on("error", () => { process.exitCode = 1; });
-    server.listen(pipeName(key));
+    server.on("listening", () => {
+        if (isPidAlive(process.ppid)) {
+            const parentPid = process.ppid;
+            parentWatch = setInterval(() => {
+                if (!isPidAlive(parentPid)) shutdown(0);
+            }, 5000);
+            parentWatch.unref();
+        }
+    });
+    server.on("error", async (error) => {
+        if (!shuttingDown && error && error.code === "EADDRINUSE" && attempts < 20) {
+            attempts += 1;
+            if (attempts === 1 || attempts % 5 === 0) await supersedeExisting(key);
+            if (!shuttingDown) {
+                setTimeout(() => {
+                    if (!shuttingDown) server.listen(pipe);
+                }, 200);
+            }
+        } else {
+            shutdown(1);
+        }
+    });
+    server.listen(pipe);
 }
 
 async function deliver({ key, id, text, probe, images = [] }) {
@@ -266,7 +351,7 @@ async function deliver({ key, id, text, probe, images = [] }) {
     }
 }
 
-if (process.argv[2] === "--serve") {
+if (process.argv.slice(2).includes("--serve")) {
     const key = process.env.CSB_ANTIGRAVITY_FEISHU_KEY || "";
     if (HEX_KEY.test(key)) serve(key);
 } else {
